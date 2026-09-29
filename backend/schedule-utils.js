@@ -374,6 +374,43 @@ export function parseStudioScheduleLabel(text, now = new Date()) {
 }
 
 /**
+ * Khoảng cách (phút) giữa mốc lịch xa nhất và mốc kế nó mà vượt qua thì coi là
+ * bất thường.
+ *
+ * Một loạt lịch thật, dù dài bao nhiêu video, luôn có bước nhảy giữa hai mốc kề
+ * nhau đúng bằng interval đã cấu hình (vài phút tới vài chục phút). Khoảng cách
+ * lớn hơn hẳn mức đó chỉ có thể do mốc xa nhất là một lịch lẻ không thuộc loạt
+ * vừa quét được -- ví dụ user5812936136683 ngày 28/9: loạt 21 video tự tăng dần
+ * 15 phút một lần dừng ở 4:00 sáng 29/9, nhưng kênh còn có sẵn một video khác
+ * được hẹn riêng cho 10:20 tối cùng ngày. Bám theo mốc xa nhất tuyệt đối khiến
+ * lượt kế tiếp nhảy thẳng tới 10:20 tối, bỏ trống 18 tiếng không video nào.
+ */
+export const SCHEDULE_ANCHOR_OUTLIER_GAP_MINUTES = 120;
+
+/**
+ * Chọn mốc lịch xa nhất trong các lịch đang chờ đăng để làm neo cho loạt kế
+ * tiếp -- trừ khi mốc đó cách mốc gần nó thứ nhì quá xa, báo hiệu đây là một
+ * lịch lẻ không thuộc loạt vừa quét được. Khi đó trả về `anchor: null` kèm
+ * `outlier` mô tả hai mốc liên quan, để nơi gọi dừng lại và báo rõ thay vì lặng
+ * lẽ nối theo một mốc không liên quan.
+ */
+export function pickPendingScheduleAnchor(times, { outlierGapMinutes = SCHEDULE_ANCHOR_OUTLIER_GAP_MINUTES } = {}) {
+    const valid = (times || []).filter((t) => t instanceof Date && !Number.isNaN(t.getTime()));
+    if (valid.length === 0) return { anchor: null, outlier: null };
+
+    const [latest, secondLatest] = [...valid].sort((a, b) => b.getTime() - a.getTime());
+
+    if (secondLatest) {
+        const gapMinutes = (latest.getTime() - secondLatest.getTime()) / (60 * 1000);
+        if (gapMinutes > outlierGapMinutes) {
+            return { anchor: null, outlier: { latest, secondLatest, gapMinutes } };
+        }
+    }
+
+    return { anchor: latest, outlier: null };
+}
+
+/**
  * Ước lượng loạt lịch của lượt chạy KẾ TIẾP, để trả lời câu "bấm chạy bây giờ
  * thì video cuối lên lúc mấy giờ".
  *

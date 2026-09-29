@@ -20,6 +20,7 @@ import {
     STUDIO_MAX_PENDING_DAYS,
     parseScheduleValue,
     parseStudioScheduleLabel,
+    pickPendingScheduleAnchor,
     formatScheduleValue,
     getScheduleHintText,
     inferScheduleFieldKind,
@@ -4407,7 +4408,7 @@ async function checkExistingScheduledTime(page, log, maxAttempts = 5) {
             // Quét các dòng đầu danh sách chứ không chỉ dòng trên cùng, và lấy mốc
             // xa nhất, để lịch mới luôn nối tiếp phía sau bất kể TikTok sắp xếp
             // các video đã lên lịch theo thứ tự nào.
-            let latest = null;
+            const pendingTimes = [];
             // Mốc vượt trần là dấu hiệu việc đọc nhãn đang hỏng, không phải một
             // lịch thật. Bỏ riêng dòng đó không đủ: nếu đọc sai một dòng thì
             // những dòng còn lại cũng đáng ngờ, mà đoán sai chỗ loạt cũ đang nằm
@@ -4439,16 +4440,29 @@ async function checkExistingScheduledTime(page, log, maxAttempts = 5) {
                 }
 
                 log(`[Content Check] Pending schedule: "${timeText}" -> ${parsed.toISOString()}`);
-                if (!latest || parsed.getTime() > latest.getTime()) latest = parsed;
+                pendingTimes.push(parsed);
             }
 
             if (outOfRangeLabel) {
                 throw new Error(`Schedule label "${outOfRangeLabel}" is further out than TikTok allows, so the content list cannot be trusted.`);
             }
 
-            if (latest) {
-                log(`[Content Check] Latest pending schedule: ${latest.toISOString()}`);
-                return latest;
+            const { anchor, outlier } = pickPendingScheduleAnchor(pendingTimes);
+
+            // Mốc xa nhất cách mốc kế nó quá xa là dấu hiệu nó là một lịch lẻ
+            // không thuộc loạt vừa quét được (vd. một video hẹn riêng buổi tối
+            // trong khi loạt vừa dựng xong dừng ở rạng sáng cùng ngày). Bám theo
+            // nó sẽ để trống hàng giờ không video nào — dừng và báo rõ thay vì
+            // đoán, để người dùng tự quyết định thay vì lặng lẽ tạo khoảng trống.
+            if (outlier) {
+                throw new Error(
+                    `Latest pending schedule ${outlier.latest.toISOString()} is ${Math.round(outlier.gapMinutes)} minutes ahead of the next one (${outlier.secondLatest.toISOString()}) — looks like an unrelated leftover schedule, not the tail of this batch. Refusing to anchor on it.`
+                );
+            }
+
+            if (anchor) {
+                log(`[Content Check] Latest pending schedule: ${anchor.toISOString()}`);
+                return anchor;
             }
 
             if (labelCount > 0) {

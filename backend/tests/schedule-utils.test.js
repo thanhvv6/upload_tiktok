@@ -11,7 +11,8 @@ import {
     formatScheduleValue,
     sortScheduleInputs,
     parseScheduleValue,
-    parseStudioScheduleLabel
+    parseStudioScheduleLabel,
+    pickPendingScheduleAnchor
 } from '../schedule-utils.js';
 
 test('computeNextScheduledTime starts at +20 minutes and rounds up to 5-minute mark', () => {
@@ -383,4 +384,55 @@ test('computeAutoIncrementTime chains from a delayed first slot', () => {
     assert.equal(first.toISOString(), '2026-04-12T11:20:00.000Z');
     assert.equal(second.toISOString(), '2026-04-12T11:30:00.000Z');
     assert.equal(third.toISOString(), '2026-04-12T11:40:00.000Z');
+});
+
+test('pickPendingScheduleAnchor flags an unrelated leftover slot instead of anchoring to it', () => {
+    // Reproduces user5812936136683 on 2026-09-28: a 21-video catch-up batch
+    // scheduled itself 15 minutes apart down to 4:00 AM on the 29th, but the
+    // channel also had an unrelated single post already pending for 10:20 PM
+    // that same day. Picking the absolute-latest pending time as the anchor
+    // made the next run jump straight to 10:20 PM, leaving an 18-hour gap with
+    // nothing scheduled in between.
+    const batchTail = [
+        new Date('2026-09-28T19:45:00.000Z'), // Sep 29, 2:45 AM
+        new Date('2026-09-28T20:00:00.000Z'), // Sep 29, 3:00 AM
+        new Date('2026-09-28T20:15:00.000Z'), // Sep 29, 3:15 AM
+        new Date('2026-09-28T20:30:00.000Z'), // Sep 29, 3:30 AM
+        new Date('2026-09-28T20:45:00.000Z'), // Sep 29, 3:45 AM
+        new Date('2026-09-28T21:00:00.000Z'), // Sep 29, 4:00 AM
+    ];
+    const leftoverSlot = new Date('2026-09-29T15:20:00.000Z'); // Sep 29, 10:20 PM
+
+    const result = pickPendingScheduleAnchor([...batchTail, leftoverSlot]);
+
+    assert.equal(result.anchor, null);
+    assert.ok(result.outlier);
+    assert.equal(result.outlier.latest.toISOString(), leftoverSlot.toISOString());
+    assert.equal(result.outlier.secondLatest.toISOString(), '2026-09-28T21:00:00.000Z');
+    assert.equal(result.outlier.gapMinutes, 1100);
+});
+
+test('pickPendingScheduleAnchor anchors to the latest slot when it is only one increment past the rest', () => {
+    // Only the gap between the two furthest-out slots matters, not how far the
+    // whole batch stretches back -- a long-running batch stays "normal" as
+    // long as it never leaps ahead of its own rhythm.
+    const times = [
+        new Date('2026-09-28T14:45:00.000Z'),
+        new Date('2026-09-28T20:30:00.000Z'),
+        new Date('2026-09-28T20:45:00.000Z'),
+        new Date('2026-09-28T21:00:00.000Z'),
+    ];
+
+    const result = pickPendingScheduleAnchor(times);
+
+    assert.equal(result.anchor.toISOString(), '2026-09-28T21:00:00.000Z');
+    assert.equal(result.outlier, null);
+});
+
+test('pickPendingScheduleAnchor handles a single pending slot or none at all', () => {
+    const onlySlot = new Date('2026-09-28T21:00:00.000Z');
+
+    assert.equal(pickPendingScheduleAnchor([onlySlot]).anchor.toISOString(), onlySlot.toISOString());
+    assert.equal(pickPendingScheduleAnchor([]).anchor, null);
+    assert.equal(pickPendingScheduleAnchor([]).outlier, null);
 });
