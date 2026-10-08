@@ -1,8 +1,9 @@
 /**
- * Renaming a group touches two places that can disagree: the `groups` row plus
- * every profile's `video_folder`, and the group's folder under uploads/.
- * This module keeps them in step -- the DB half runs in one transaction, and
- * the folder rename is undone by hand if that transaction fails.
+ * Renaming a group touches several places that can disagree: the `groups` row,
+ * every profile's `video_folder`, the group's folder under uploads/, and
+ * (when the caller has one) its old-video archive folder. This module keeps
+ * them in step -- the DB half runs in one transaction, and any folder already
+ * renamed is undone by hand if that transaction fails.
  */
 
 import fs from 'fs';
@@ -13,6 +14,7 @@ import {
     normalizeGroupName,
     assertGroupNameAvailable
 } from './group-store.js';
+import { mergeMoveFolder } from './profile-folder.js';
 
 const createRenameError = (message, status) => {
     const error = new Error(message);
@@ -21,9 +23,14 @@ const createRenameError = (message, status) => {
 };
 
 /**
- * @returns {{unchanged: boolean, name: string, folderRenamed: boolean, updatedProfiles: number}}
+ * @param {object} params
+ * @param {string} [params.archiveRoot] - Root of the old-video archive. When
+ *   given, old_videos/<old name> is renamed to old_videos/<new name> too;
+ *   omit it to leave the archive untouched (e.g. in callers/tests that don't
+ *   care about it).
+ * @returns {{unchanged: boolean, name: string, folderRenamed: boolean, archiveRenamed: boolean, updatedProfiles: number}}
  */
-export function renameGroupWithFolder(db, { id, name, uploadsDir }) {
+export function renameGroupWithFolder(db, { id, name, uploadsDir, archiveRoot = null }) {
     const current = getGroupById(db, id);
     if (!current) {
         throw createRenameError('Group not found', 404);
@@ -35,6 +42,7 @@ export function renameGroupWithFolder(db, { id, name, uploadsDir }) {
             unchanged: true,
             name: newName,
             folderRenamed: false,
+            archiveRenamed: false,
             updatedProfiles: 0
         };
     }
@@ -44,6 +52,12 @@ export function renameGroupWithFolder(db, { id, name, uploadsDir }) {
     const newFolder = path.join(uploadsDir, newName);
     if (fs.existsSync(newFolder)) {
         throw createRenameError('Target folder already exists', 400);
+    }
+
+    const oldArchiveFolder = archiveRoot ? path.join(archiveRoot, current.name) : null;
+    const newArchiveFolder = archiveRoot ? path.join(archiveRoot, newName) : null;
+    if (newArchiveFolder && fs.existsSync(newArchiveFolder)) {
+        throw createRenameError('Target archive folder already exists', 400);
     }
 
     // A group with no imported profiles has no folder yet -- renaming it is a
@@ -59,6 +73,34 @@ export function renameGroupWithFolder(db, { id, name, uploadsDir }) {
         } catch (err) {
             console.error('Rename group folder error:', err);
             throw createRenameError('Failed to rename group folder', 500);
+        }
+    }
+
+    // A group with nothing archived yet has no old-video folder either --
+    // just as fine to skip as the uploads/ case above.
+    let archiveRenamed = false;
+    if (oldArchiveFolder && fs.existsSync(oldArchiveFolder)) {
+        try {
+            // mergeMoveFolder rather than a plain renameSync: the archive can
+            // sit on a different disk than uploads/, where rename(2) fails
+            // outright. The pre-check above guarantees newArchiveFolder does
+            // not exist yet, so this always ends up a plain move, never an
+            // actual merge.
+            mergeMoveFolder(oldArchiveFolder, newArchiveFolder);
+            archiveRenamed = true;
+            console.log(
+                `Renamed group archive folder from ${current.name} to ${newName}`
+            );
+        } catch (err) {
+            if (folderRenamed) {
+                try {
+                    fs.renameSync(newFolder, oldFolder);
+                } catch (rollbackErr) {
+                    console.error('Rollback group folder rename failed:', rollbackErr);
+                }
+            }
+            console.error('Rename group archive folder error:', err);
+            throw createRenameError('Failed to rename group archive folder', 500);
         }
     }
 
@@ -104,6 +146,16 @@ export function renameGroupWithFolder(db, { id, name, uploadsDir }) {
                 );
             }
         }
+        if (archiveRenamed) {
+            try {
+                mergeMoveFolder(newArchiveFolder, oldArchiveFolder);
+            } catch (rollbackErr) {
+                console.error(
+                    'Rollback group archive folder rename failed:',
+                    rollbackErr
+                );
+            }
+        }
         console.error('Rename group DB error:', err);
         if (!err.status) err.status = 500;
         throw err;
@@ -117,6 +169,7 @@ export function renameGroupWithFolder(db, { id, name, uploadsDir }) {
         unchanged: false,
         name: newName,
         folderRenamed,
+        archiveRenamed,
         updatedProfiles
     };
 }

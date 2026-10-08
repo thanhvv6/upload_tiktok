@@ -60,6 +60,7 @@ test('renames the folder, the group row and every profile video_folder', (t) => 
         unchanged: false,
         name: 'Beta',
         folderRenamed: true,
+        archiveRenamed: false,
         updatedProfiles: 2
     });
     assert.equal(nameOf(db, 'g-1'), 'Beta');
@@ -181,6 +182,108 @@ test('rejects a duplicate name before touching the folder', (t) => {
         (err) => err.status === 400 && /already exists/i.test(err.message)
     );
     assert.equal(fs.existsSync(path.join(uploadsDir, 'Alpha')), true);
+});
+
+// --- archiveRoot ------------------------------------------------------------
+
+test('also renames the group archive folder when archiveRoot is given', (t) => {
+    const db = makeDb();
+    const uploadsDir = makeUploadsDir(t);
+    const archiveRoot = makeUploadsDir(t);
+    createGroup(db, { id: 'g-1', name: 'Alpha' });
+    fs.mkdirSync(path.join(archiveRoot, 'Alpha', '2026-01-01'), { recursive: true });
+    fs.writeFileSync(path.join(archiveRoot, 'Alpha', '2026-01-01', 'a.mp4'), 'A');
+
+    const result = renameGroupWithFolder(db, {
+        id: 'g-1',
+        name: 'Beta',
+        uploadsDir,
+        archiveRoot
+    });
+
+    assert.equal(result.archiveRenamed, true);
+    assert.equal(fs.existsSync(path.join(archiveRoot, 'Alpha')), false);
+    assert.equal(
+        fs.readFileSync(path.join(archiveRoot, 'Beta', '2026-01-01', 'a.mp4'), 'utf8'),
+        'A'
+    );
+});
+
+test('a group with nothing archived yet is unaffected by archiveRoot', (t) => {
+    const db = makeDb();
+    const uploadsDir = makeUploadsDir(t);
+    const archiveRoot = makeUploadsDir(t);
+    createGroup(db, { id: 'g-1', name: 'Alpha' });
+
+    const result = renameGroupWithFolder(db, {
+        id: 'g-1',
+        name: 'Beta',
+        uploadsDir,
+        archiveRoot
+    });
+
+    assert.equal(result.archiveRenamed, false);
+});
+
+test('omitting archiveRoot leaves any existing archive folder untouched', (t) => {
+    const db = makeDb();
+    const uploadsDir = makeUploadsDir(t);
+    createGroup(db, { id: 'g-1', name: 'Alpha' });
+
+    const result = renameGroupWithFolder(db, { id: 'g-1', name: 'Beta', uploadsDir });
+
+    assert.equal(result.archiveRenamed, false);
+});
+
+test('refuses to rename the archive onto an existing folder, before touching anything', (t) => {
+    const db = makeDb();
+    const uploadsDir = makeUploadsDir(t);
+    const archiveRoot = makeUploadsDir(t);
+    createGroup(db, { id: 'g-1', name: 'Alpha' });
+    fs.mkdirSync(path.join(uploadsDir, 'Alpha'), { recursive: true });
+    fs.mkdirSync(path.join(archiveRoot, 'Alpha'), { recursive: true });
+    fs.mkdirSync(path.join(archiveRoot, 'Beta'), { recursive: true });
+
+    assert.throws(
+        () => renameGroupWithFolder(db, { id: 'g-1', name: 'Beta', uploadsDir, archiveRoot }),
+        (err) => err.status === 400 && /Target archive folder already exists/i.test(err.message)
+    );
+    assert.equal(fs.existsSync(path.join(uploadsDir, 'Alpha')), true);
+    assert.equal(fs.existsSync(path.join(archiveRoot, 'Alpha')), true);
+    assert.equal(nameOf(db, 'g-1'), 'Alpha');
+});
+
+test('a failure mid-update rolls back the archive folder rename too', (t) => {
+    const db = makeDb();
+    const uploadsDir = makeUploadsDir(t);
+    const archiveRoot = makeUploadsDir(t);
+    createGroup(db, { id: 'g-1', name: 'Alpha' });
+    fs.mkdirSync(path.join(archiveRoot, 'Alpha'), { recursive: true });
+    fs.writeFileSync(path.join(archiveRoot, 'Alpha', 'a.mp4'), 'A');
+    addProfile(db, 'p-1', 'g-1', path.join(uploadsDir, 'Alpha', 'p-1'));
+
+    const realPrepare = db.prepare.bind(db);
+    db.prepare = (sql) => {
+        const stmt = realPrepare(sql);
+        if (!sql.startsWith('UPDATE profiles SET video_folder')) return stmt;
+        return {
+            run: () => {
+                throw new Error('disk on fire');
+            }
+        };
+    };
+    t.after(() => {
+        db.prepare = realPrepare;
+    });
+
+    assert.throws(
+        () => renameGroupWithFolder(db, { id: 'g-1', name: 'Beta', uploadsDir, archiveRoot }),
+        (err) => err.status === 500 && /disk on fire/.test(err.message)
+    );
+
+    assert.equal(fs.existsSync(path.join(archiveRoot, 'Alpha')), true);
+    assert.equal(fs.existsSync(path.join(archiveRoot, 'Beta')), false);
+    assert.equal(fs.readFileSync(path.join(archiveRoot, 'Alpha', 'a.mp4'), 'utf8'), 'A');
 });
 
 test('throws 404 for an unknown group', (t) => {
