@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import axios from 'axios';
 import {
   Plus,
@@ -34,11 +35,16 @@ import {
   LogIn,
   Image,
   Camera,
-  BarChart2
+  BarChart2,
+  LayoutGrid,
+  List,
+  MoreVertical,
+  Bug
 } from 'lucide-react';
 
 import { motion, AnimatePresence } from 'framer-motion';
 import StatsModal from './components/StatsModal';
+import MusicCheckModal from './components/MusicCheckModal';
 
 /**
  * Tách ô nhạc của profile thành danh sách bài.
@@ -405,6 +411,252 @@ const ProfileCard = React.memo(React.forwardRef(({
 }));
 ProfileCard.displayName = 'ProfileCard';
 
+const ProfileListRow = React.memo(React.forwardRef(({
+  profile,
+  isSelected,
+  onToggleSelected,
+  onDelete,
+  onOpen,
+  onStart,
+  onEngage,
+  onStopEngage,
+  isEngaging,
+  onLoginTikTok,
+  onStopLoginTikTok,
+  isLoggingIn,
+  onChangeAvatar,
+  isChangingAvatar,
+  onAddFavoriteMusic,
+  isAddingFavoriteMusic,
+  getStatusColor,
+  editingId,
+  setEditingId,
+  editingValue,
+  setEditingValue,
+  onUpdateName,
+  onEdit,
+  onOpenFolder,
+  groups
+}, ref) => {
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  useEffect(() => { setAvatarFailed(false); }, [profile.channel_avatar_at]);
+  const showAvatar = !!profile.channel_avatar && !avatarFailed;
+
+  const effectiveStatus = isEngaging ? 'engaging'
+    : isLoggingIn ? 'logging_in'
+    : isChangingAvatar ? 'changing_avatar'
+    : isAddingFavoriteMusic ? 'adding_favorite_music'
+    : (profile.status || 'idle');
+  const isRunning = ['uploading', 'engaging', 'logging_in', 'changing_avatar', 'adding_favorite_music']
+    .includes(effectiveStatus);
+  const isUploadBusy = profile.status === 'uploading' || profile.status === 'queued';
+
+  // Menu "..." gom các hành động ít dùng để hàng giữ được gọn. Mỗi hàng nằm
+  // trong một "card" có overflow: hidden và (do framer-motion animate opacity)
+  // tự tạo stacking context riêng, nên một popup menu định vị "absolute" bên
+  // trong hàng sẽ bị hàng kế tiếp đè lên/che khuất dù overflow đã mở. Portal
+  // menu thẳng ra document.body và tự tính toạ độ theo nút bấm để tránh hẳn
+  // vấn đề overflow/stacking-context giữa các hàng.
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState({ top: 0, right: 0 });
+  const menuBtnRef = useRef(null);
+  const menuPopupRef = useRef(null);
+  const openMenu = () => {
+    const rect = menuBtnRef.current.getBoundingClientRect();
+    setMenuPos({ top: rect.bottom + 6, right: Math.max(8, window.innerWidth - rect.right) });
+    setMenuOpen(true);
+  };
+  useEffect(() => {
+    if (!menuOpen) return;
+    const closeIfOutside = (e) => {
+      if (menuBtnRef.current?.contains(e.target)) return;
+      if (menuPopupRef.current?.contains(e.target)) return;
+      setMenuOpen(false);
+    };
+    const close = () => setMenuOpen(false);
+    document.addEventListener('mousedown', closeIfOutside);
+    // capture:true để bắt được cả cuộn bên trong danh sách profile, không chỉ cuộn window.
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      document.removeEventListener('mousedown', closeIfOutside);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [menuOpen]);
+
+  const folderStatus = profile.folder_status || 'not_set';
+  const folderCount = profile.video_count || 0;
+  const folderClickable = folderStatus === 'ok';
+  const folderConfig = folderStatus === 'not_set'
+    ? { color: 'var(--error)', bg: 'rgba(239, 68, 68, 0.12)', text: 'Chưa set folder' }
+    : folderStatus === 'missing'
+      ? { color: 'var(--error)', bg: 'rgba(239, 68, 68, 0.12)', text: 'Folder không tồn tại' }
+      : folderCount > 0
+        ? { color: 'var(--success)', bg: 'rgba(34, 197, 94, 0.12)', text: `${folderCount} videos` }
+        : { color: 'var(--text-muted)', bg: 'rgba(148, 163, 184, 0.12)', text: '0 videos' };
+
+  const menuItem = (icon, label, onClick, disabled, tint) => (
+    <button
+      onClick={() => { setMenuOpen(false); onClick(); }}
+      disabled={disabled}
+      style={{
+        display: 'flex', alignItems: 'center', gap: '8px', width: '100%',
+        padding: '8px 12px', background: 'none', border: 'none', textAlign: 'left',
+        color: disabled ? 'var(--text-muted)' : (tint || 'var(--ink)'),
+        cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1,
+        fontSize: '0.8rem', fontWeight: '600', borderRadius: '8px'
+      }}
+    >
+      {icon}
+      {label}
+    </button>
+  );
+
+  return (
+    <motion.div
+      ref={ref}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      className={`glass card s-${effectiveStatus}${isRunning ? ' is-running' : ''}`}
+      style={{ display: 'flex', alignItems: 'center', gap: '14px', padding: '10px 16px', flexWrap: 'wrap' }}
+    >
+      <input
+        type="checkbox"
+        checked={isSelected}
+        onChange={() => onToggleSelected(profile.id)}
+        style={{ width: '18px', height: '18px', accentColor: 'var(--primary)', cursor: 'pointer', flexShrink: 0 }}
+      />
+
+      <div style={{
+        background: 'rgba(56, 189, 248, 0.1)', width: '32px', height: '32px', borderRadius: '9px',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', flexShrink: 0
+      }}>
+        {showAvatar ? (
+          <img
+            src={`/api/profiles/${profile.id}/avatar?v=${encodeURIComponent(profile.channel_avatar_at || '')}`}
+            alt=""
+            onError={() => setAvatarFailed(true)}
+            style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+          />
+        ) : (
+          <Globe size={16} color="var(--accent)" />
+        )}
+      </div>
+
+      <div style={{ minWidth: '140px', flex: '1 1 160px' }}>
+        {editingId === profile.id ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <input
+              autoFocus
+              className="input"
+              style={{ fontSize: '0.85rem', padding: '4px 8px', width: '140px' }}
+              value={editingValue}
+              onChange={(e) => setEditingValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') onUpdateName(profile.id, editingValue);
+                if (e.key === 'Escape') setEditingId(null);
+              }}
+            />
+            <button onClick={() => onUpdateName(profile.id, editingValue)} style={{ background: 'none', border: 'none', color: 'var(--success)', cursor: 'pointer', padding: '2px' }}><Check size={14} /></button>
+            <button onClick={() => setEditingId(null)} style={{ background: 'none', border: 'none', color: 'var(--error)', cursor: 'pointer', padding: '2px' }}><X size={14} /></button>
+          </div>
+        ) : (
+          <div style={{ fontSize: '0.88rem', fontWeight: '700', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={profile.name}>
+            {profile.name}
+          </div>
+        )}
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.72rem', color: getStatusColor(profile.status), flexShrink: 0, minWidth: '80px' }}>
+        <div style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: getStatusColor(profile.status), flexShrink: 0 }} />
+        {profile.status}
+      </div>
+
+      <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', flexShrink: 0, minWidth: '90px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+        {profile.group_id
+          ? (() => { const g = groups.find(gr => gr.id === profile.group_id); return g ? g.name : '—'; })()
+          : 'No group'}
+      </span>
+
+      <div
+        onClick={folderClickable ? () => onOpenFolder(profile) : undefined}
+        title={folderClickable ? 'Mở folder' : undefined}
+        style={{
+          display: 'inline-flex', alignItems: 'center', gap: '4px', padding: '3px 8px', borderRadius: '999px',
+          fontSize: '0.65rem', fontWeight: '600', color: folderConfig.color, background: folderConfig.bg,
+          cursor: folderClickable ? 'pointer' : 'default', userSelect: 'none', flexShrink: 0, whiteSpace: 'nowrap'
+        }}
+      >
+        <FolderOpen size={11} />
+        {folderConfig.text}
+      </div>
+
+      <div style={{ display: 'flex', gap: '6px', marginLeft: 'auto', flexShrink: 0 }}>
+        <button
+          className="btn btn-ghost"
+          onClick={() => onOpen(profile.id)}
+          style={{ display: 'flex', padding: '6px 10px', borderRadius: '8px', gap: '4px', fontSize: '0.74rem', fontWeight: '600', whiteSpace: 'nowrap' }}
+        >
+          <ExternalLink size={13} /> OPEN
+        </button>
+
+        <button
+          className={`btn ${profile.status === 'uploading' ? 'btn-tinted' : 'btn-ghost'}`}
+          onClick={() => onStart(profile.id)}
+          disabled={profile.status === 'uploading' || isEngaging}
+          style={{ display: 'flex', padding: '6px 10px', borderRadius: '8px', gap: '4px', fontSize: '0.74rem', fontWeight: '600', whiteSpace: 'nowrap', '--tint': profile.status === 'uploading' ? 'var(--sky)' : profile.status === 'queued' ? 'var(--indigo)' : 'var(--pink)' }}
+        >
+          {profile.status === 'uploading' ? (
+            <RefreshCw size={13} className="animate-pulse" />
+          ) : (
+            <Play size={13} fill="white" />
+          )}
+          {profile.status === 'uploading' ? 'ACTIVE' : profile.status === 'queued' ? 'CHẠY NGAY' : 'START'}
+        </button>
+
+        <button
+          ref={menuBtnRef}
+          className="btn btn-ghost"
+          onClick={() => (menuOpen ? setMenuOpen(false) : openMenu())}
+          title="Thêm hành động"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '6px 8px', borderRadius: '8px' }}
+        >
+          <MoreVertical size={15} />
+        </button>
+
+        {menuOpen && createPortal(
+          <div
+            ref={menuPopupRef}
+            className="glass"
+            style={{
+              position: 'fixed', top: menuPos.top, right: menuPos.right, minWidth: '200px',
+              padding: '6px', borderRadius: '12px', zIndex: 1000, display: 'flex', flexDirection: 'column', gap: '2px',
+              boxShadow: '0 12px 32px rgba(0,0,0,0.35)'
+            }}
+          >
+            {menuItem(<Edit3 size={14} />, 'Đổi tên', () => { setEditingId(profile.id); setEditingValue(profile.name); }, false)}
+            {isEngaging
+              ? menuItem(<StopCircle size={14} />, 'Dừng Engage', () => onStopEngage(profile.id), isUploadBusy, 'var(--red)')
+              : menuItem(<Heart size={14} />, 'Engage', () => onEngage(profile.id), isUploadBusy)}
+            {isLoggingIn
+              ? menuItem(<StopCircle size={14} />, 'Dừng Login', () => onStopLoginTikTok(profile.id), isUploadBusy, 'var(--red)')
+              : menuItem(<LogIn size={14} />, 'Login TikTok', () => onLoginTikTok(profile.id), isUploadBusy || (!profile.email && !profile.pass))}
+            {menuItem(<Camera size={14} />, 'Đổi Avatar', () => onChangeAvatar(profile.id), isUploadBusy || isChangingAvatar)}
+            {menuItem(<Music size={14} />, 'Nhạc yêu thích', () => onAddFavoriteMusic(profile.id), isUploadBusy || isAddingFavoriteMusic)}
+            {menuItem(<Settings size={14} />, 'Edit settings', () => onEdit(profile.id), false)}
+            <div style={{ height: '1px', background: 'var(--border)', margin: '4px 0' }} />
+            {menuItem(<Trash2 size={14} />, 'Xoá profile', () => onDelete(profile.id), false, 'var(--error)')}
+          </div>,
+          document.body
+        )}
+      </div>
+    </motion.div>
+  );
+}));
+ProfileListRow.displayName = 'ProfileListRow';
+
 const App = () => {
   const [profiles, setProfiles] = useState([]);
   const [config, setConfig] = useState({ videoFolder: '', maxConcurrency: 2, statsLimitDate: null, postDelayEnabled: 0, postDelayMinutes: 60 });
@@ -429,6 +681,23 @@ const App = () => {
   const [groups, setGroups] = useState([]);
   const [newGroupName, setNewGroupName] = useState('');
   const [groupFilter, setGroupFilter] = useState('all');
+  // Dạng hiển thị danh sách profile: 'grid' (mặc định) hoặc 'list'. Nhớ lựa
+  // chọn qua localStorage để không phải chọn lại mỗi lần load trang.
+  const [viewMode, setViewMode] = useState(() => {
+    try {
+      const saved = localStorage.getItem('profileViewMode');
+      return saved === 'list' ? 'list' : 'grid';
+    } catch {
+      return 'grid';
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('profileViewMode', viewMode);
+    } catch {
+      // localStorage có thể bị chặn (private mode) -- bỏ qua, không ảnh hưởng chức năng chính.
+    }
+  }, [viewMode]);
   const [editingGroupId, setEditingGroupId] = useState(null);
   const [editingGroupValue, setEditingGroupValue] = useState('');
   const [selectedForRun, setSelectedForRun] = useState(() => new Set());
@@ -459,6 +728,8 @@ const App = () => {
   const [editingProfileId, setEditingProfileId] = useState(null);
   const [isStatsModalOpen, setIsStatsModalOpen] = useState(false);
   const [statsProfileIds, setStatsProfileIds] = useState([]);
+  const [isMusicCheckModalOpen, setIsMusicCheckModalOpen] = useState(false);
+  const [musicCheckProfile, setMusicCheckProfile] = useState(null);
 
 
   const filteredProfiles = useMemo(() => {
@@ -1057,6 +1328,18 @@ const App = () => {
       setMessage({ type: 'error', text: err.response?.data?.error || 'Lỗi khi dọn rác' });
     }
     setTimeout(() => setMessage(null), 5000);
+  };
+
+  const openMusicCheckModal = () => {
+    if (selectedForRun.size !== 1) {
+      setMessage({ type: 'error', text: 'Chọn đúng 1 profile để check nhạc.' });
+      setTimeout(() => setMessage(null), 3000);
+      return;
+    }
+    const profileId = [...selectedForRun][0];
+    const profile = profiles.find((p) => p.id === profileId);
+    setMusicCheckProfile({ id: profileId, name: profile?.name || profileId });
+    setIsMusicCheckModalOpen(true);
   };
 
   const openStatsModal = () => {
@@ -1745,9 +2028,7 @@ const App = () => {
             <section>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '32px', flexWrap: 'wrap', gap: '16px' }}>
                 <div style={{ minWidth: 0 }}>
-                  <h2 style={{ fontSize: '1.5rem', fontWeight: '700', marginBottom: '4px' }}>Profiles Dashboard</h2>
-                  <p style={{ color: 'var(--text-muted)' }}>Manage and automate your TikTok accounts</p>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', marginTop: '16px', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
                     <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
                       Group
                       <select
@@ -1774,109 +2055,111 @@ const App = () => {
                         Chọn tất cả
                       </label>
                     )}
-                    {selectedForRun.size > 0 && (
-                      <span style={{ fontSize: '0.85rem', color: 'var(--accent)', whiteSpace: 'nowrap' }}>
+                  </div>
+                  {selectedForRun.size > 0 && (
+                    <div style={{ marginTop: '8px' }}>
+                      <span style={{ fontSize: '0.85rem', color: 'var(--accent)' }}>
                         Đã chọn {selectedForRun.size} profile
                         {bulkRunMode === 'sequential' ? ' (chạy tuần tự)' : ' (chạy cùng lúc)'}
                       </span>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
-                <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexShrink: 1, flexWrap: 'wrap' }}>
+                <div className="icon-toolbar" style={{ display: 'flex', gap: '8px', alignItems: 'center', flexShrink: 0, flexWrap: 'nowrap' }}>
                   <button
-                    className="btn btn-secondary"
+                    className="btn btn-secondary icon-btn"
                     onClick={() => setIsCreateProfileModalOpen(true)}
-                    style={{ gap: '10px' }}
+                    data-tooltip="Thêm mới"
+                    aria-label="Thêm mới"
                   >
                     <Plus size={18} />
-                    Thêm mới
                   </button>
                   <button
-                    className="btn btn-secondary"
+                    className="btn btn-secondary icon-btn"
                     onClick={() => setIsImportModalOpen(true)}
-                    style={{ gap: '10px' }}
+                    data-tooltip="Import CSV"
+                    aria-label="Import CSV"
                   >
                     <Upload size={18} />
-                    Import CSV
                   </button>
                   <button
-                    className="btn btn-secondary"
+                    className="btn btn-secondary icon-btn"
                     onClick={() => setIsImportFolderModalOpen(true)}
-                    style={{ gap: '10px' }}
+                    data-tooltip="Import Folder"
+                    aria-label="Import Folder"
                   >
                     <FolderOpen size={18} />
-                    Import Folder
                   </button>
                   <button
-                    className="btn btn-ghost"
+                    className="btn btn-ghost icon-btn"
                     onClick={() => setIsExportFolderModalOpen(true)}
                     disabled={selectedForRun.size === 0}
-                    title={selectedForRun.size === 0 ? 'Tick checkbox trên các profile cần export' : 'Export danh sách profile đã chọn thành thư mục/ZIP theo format TikTok_Export'}
-                    style={{ gap: '10px', '--tint': 'var(--sky)' }}
+                    data-tooltip={selectedForRun.size === 0 ? 'Export Folder — tick checkbox trên các profile cần export' : `Export Folder (${selectedForRun.size})`}
+                    aria-label="Export Folder"
+                    style={{ '--tint': 'var(--sky)' }}
                   >
                     <Download size={18} />
-                    Export Folder ({selectedForRun.size})
                   </button>
                   <button
-                    className="btn btn-ghost"
+                    className="btn btn-ghost icon-btn"
                     onClick={clearTrash}
                     disabled={selectedForRun.size === 0}
-                    title={selectedForRun.size === 0 ? 'Tick checkbox trên từng profile cần dọn rác' : 'Xoá cache/thùng rác của các profile đã chọn để tiết kiệm dung lượng'}
-                    style={{ gap: '10px', '--tint': 'var(--amber)' }}
+                    data-tooltip={selectedForRun.size === 0 ? 'Clear Trash — tick checkbox trên từng profile cần dọn rác' : 'Clear Trash'}
+                    aria-label="Clear Trash"
+                    style={{ '--tint': 'var(--amber)' }}
                   >
                     <Trash2 size={18} />
-                    Clear Trash
                   </button>
                   <button
-                    className="btn btn-ghost"
+                    className="btn btn-ghost icon-btn"
                     onClick={clearDebugFiles}
-                    title="Xóa file debug PNG và dọn automation.log để giải phóng dung lượng (~300-600MB)"
-                    style={{ gap: '10px', '--tint': 'var(--amber)' }}
+                    data-tooltip="Clear Debug"
+                    aria-label="Clear Debug"
+                    style={{ '--tint': 'var(--amber)' }}
                   >
-                    <Trash2 size={18} />
-                    Clear Debug
+                    <Bug size={18} />
                   </button>
                   <button
-                    className="btn btn-ghost"
+                    className="btn btn-ghost icon-btn"
                     onClick={deleteSelectedProfiles}
                     disabled={selectedForRun.size === 0}
-                    title={selectedForRun.size === 0 ? 'Tick checkbox trên từng profile cần xóa' : 'Xoá các profile đã chọn và folder của chúng'}
-                    style={{ gap: '10px', '--tint': 'var(--red)' }}
+                    data-tooltip={selectedForRun.size === 0 ? 'Xóa Profile — tick checkbox trên từng profile cần xóa' : 'Xóa Profile'}
+                    aria-label="Xóa Profile"
+                    style={{ '--tint': 'var(--red)' }}
                   >
                     <Trash2 size={18} />
-                    Xóa Profile
                   </button>
                   <button
-                    className="btn btn-primary"
-                    onClick={() => startAutomation()}
-                    disabled={isLoading || selectedForRun.size === 0}
-                    title={selectedForRun.size === 0 ? 'Tick checkbox trên từng profile cần upload' : undefined}
-                    style={{ gap: '10px' }}
-                  >
-                    {isLoading ? <RefreshCw className="animate-pulse" size={18} /> : <Play fill="white" size={18} />}
-                    Chạy đã chọn
-                  </button>
-                  <button
-                    className="btn btn-ghost"
+                    className="btn btn-ghost icon-btn"
                     onClick={openStatsModal}
                     disabled={selectedForRun.size === 0}
-                    title={selectedForRun.size === 0 ? 'Tick checkbox trên từng profile cần thống kê' : 'Thống kê video cho các profile đã chọn'}
-                    style={{ gap: '10px', '--tint': 'var(--indigo)' }}
+                    data-tooltip={selectedForRun.size === 0 ? 'Thống kê — tick checkbox trên từng profile cần thống kê' : 'Thống kê'}
+                    aria-label="Thống kê"
+                    style={{ '--tint': 'var(--indigo)' }}
                   >
                     <BarChart2 size={18} />
-                    Thống kê
+                  </button>
+                  <button
+                    className="btn btn-ghost icon-btn"
+                    onClick={openMusicCheckModal}
+                    disabled={selectedForRun.size !== 1}
+                    data-tooltip={selectedForRun.size !== 1 ? 'Check nhạc — tick đúng 1 profile để check nhạc' : 'Check nhạc'}
+                    aria-label="Check nhạc"
+                    style={{ '--tint': 'var(--primary)' }}
+                  >
+                    <Music size={18} />
                   </button>
 
                   {/* Bulk Login button */}
                   <button
-                    className="btn btn-ghost"
+                    className="btn btn-ghost icon-btn"
                     onClick={startBulkLogin}
                     disabled={selectedForRun.size === 0 || isLoading}
-                    title={selectedForRun.size === 0 ? 'Tick checkbox trên từng profile cần Login' : 'Login TikTok cho tất cả đã chọn'}
-                    style={{ gap: '10px', '--tint': 'var(--green)' }}
+                    data-tooltip={selectedForRun.size === 0 ? 'Login đã chọn — tick checkbox trên từng profile cần Login' : 'Login đã chọn'}
+                    aria-label="Login đã chọn"
+                    style={{ '--tint': 'var(--green)' }}
                   >
                     <LogIn size={18} />
-                    Login đã chọn
                   </button>
 
                   {/* Bulk Engage button */}
@@ -1885,15 +2168,16 @@ const App = () => {
                     const allSelectedEngaging = selectedForRun.size > 0 && selectedEngaging.length === selectedForRun.size;
                     return (
                       <button
-                        className={`btn ${allSelectedEngaging ? 'btn-tinted' : 'btn-ghost'}`}
+                        className={`btn icon-btn ${allSelectedEngaging ? 'btn-tinted' : 'btn-ghost'}`}
                         onClick={() => allSelectedEngaging ? stopBulkEngage() : startBulkEngage()}
                         disabled={selectedForRun.size === 0}
-                        title={selectedForRun.size === 0 ? 'Tick checkbox trên từng profile cần Engage' : (allSelectedEngaging ? 'Dừng Engage tất cả đã chọn' : 'Bật Auto Engage cho tất cả đã chọn')}
-                        style={{ gap: '10px', '--tint': allSelectedEngaging ? 'var(--red)' : 'var(--pink)' }}
+                        data-tooltip={selectedForRun.size === 0 ? 'Engage đã chọn — tick checkbox trên từng profile cần Engage' : (allSelectedEngaging ? 'Dừng Engage tất cả đã chọn' : 'Engage đã chọn')}
+                        aria-label={allSelectedEngaging ? 'Stop Engage' : 'Engage đã chọn'}
+                        style={{ '--tint': allSelectedEngaging ? 'var(--red)' : 'var(--pink)' }}
                       >
                         {allSelectedEngaging
-                          ? <><StopCircle size={18} className="animate-pulse" /> Stop Engage</>
-                          : <><Heart size={18} /> Engage đã chọn</>
+                          ? <StopCircle size={18} className="animate-pulse" />
+                          : <Heart size={18} />
                         }
                       </button>
                     );
@@ -1904,6 +2188,15 @@ const App = () => {
 
               {/* Limit upload row */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '20px' }}>
+                <button
+                  className="btn btn-primary icon-btn tooltip-left"
+                  onClick={() => startAutomation()}
+                  disabled={isLoading || selectedForRun.size === 0}
+                  data-tooltip={selectedForRun.size === 0 ? 'Chạy đã chọn — tick checkbox trên từng profile cần upload' : 'Chạy đã chọn'}
+                  aria-label="Chạy đã chọn"
+                >
+                  {isLoading ? <RefreshCw className="animate-pulse" size={18} /> : <Play fill="white" size={18} />}
+                </button>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', height: '38px', padding: '0 12px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)', userSelect: 'none', whiteSpace: 'nowrap' }}>
                   <input
                     type="checkbox"
@@ -1936,42 +2229,83 @@ const App = () => {
                   <option value="parallel">Cùng lúc</option>
                   <option value="sequential">Tuần tự</option>
                 </select>
+
+                <div
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: '2px', padding: '3px', marginLeft: 'auto',
+                    borderRadius: '10px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)'
+                  }}
+                >
+                  <button
+                    onClick={() => setViewMode('grid')}
+                    title="Dạng lưới"
+                    style={{
+                      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '7px 10px',
+                      borderRadius: '8px', border: 'none', cursor: 'pointer',
+                      background: viewMode === 'grid' ? 'var(--primary)' : 'transparent',
+                      color: viewMode === 'grid' ? 'white' : 'var(--text-muted)'
+                    }}
+                  >
+                    <LayoutGrid size={16} />
+                  </button>
+                  <button
+                    onClick={() => setViewMode('list')}
+                    title="Dạng danh sách"
+                    style={{
+                      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '7px 10px',
+                      borderRadius: '8px', border: 'none', cursor: 'pointer',
+                      background: viewMode === 'list' ? 'var(--primary)' : 'transparent',
+                      color: viewMode === 'list' ? 'white' : 'var(--text-muted)'
+                    }}
+                  >
+                    <List size={16} />
+                  </button>
+                </div>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '24px', alignItems: 'start' }}>
-                  {filteredProfiles.map((profile) => (
-                    <ProfileCard
-                      key={profile.id}
-                      profile={profile}
-                      isSelected={selectedForRun.has(profile.id)}
-                      onToggleSelected={toggleProfileSelectedForRun}
-                      onDelete={deleteProfile}
-                      onOpen={openProfile}
-                      onOpenFolder={openProfileFolder}
-                      onStart={startAutomation}
-                      onEngage={startEngage}
-                      onStopEngage={stopEngage}
-                      isEngaging={engagingProfiles.has(profile.id)}
-                      onLoginTikTok={startLoginTikTok}
-                      onStopLoginTikTok={stopLoginTikTok}
-                      isLoggingIn={loggingInProfiles.has(profile.id)}
-                      onUpdateName={updateProfileName}
-                      onChangeAvatar={handleChangeAvatar}
-                      isChangingAvatar={changingAvatarProfiles.has(profile.id)}
-                      onAddFavoriteMusic={handleAddFavoriteMusic}
-                      isAddingFavoriteMusic={addingFavoriteMusicProfiles.has(profile.id)}
-
-                      getStatusColor={getStatusColor}
-                      editingId={editingId}
-                      setEditingId={setEditingId}
-                      editingValue={editingValue}
-                      setEditingValue={setEditingValue}
-                      onEdit={handleEditProfile}
-                      groups={groups}
-
-                    />
-                  ))}
-              </div>
+              {(() => {
+                const ProfileRow = viewMode === 'list' ? ProfileListRow : ProfileCard;
+                const commonProfileProps = {
+                  onToggleSelected: toggleProfileSelectedForRun,
+                  onDelete: deleteProfile,
+                  onOpen: openProfile,
+                  onOpenFolder: openProfileFolder,
+                  onStart: startAutomation,
+                  onEngage: startEngage,
+                  onStopEngage: stopEngage,
+                  onLoginTikTok: startLoginTikTok,
+                  onStopLoginTikTok: stopLoginTikTok,
+                  onUpdateName: updateProfileName,
+                  onChangeAvatar: handleChangeAvatar,
+                  onAddFavoriteMusic: handleAddFavoriteMusic,
+                  getStatusColor,
+                  editingId,
+                  setEditingId,
+                  editingValue,
+                  setEditingValue,
+                  onEdit: handleEditProfile,
+                  groups
+                };
+                return (
+                  <div style={viewMode === 'list'
+                    ? { display: 'flex', flexDirection: 'column', gap: '10px' }
+                    : { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '24px', alignItems: 'start' }
+                  }>
+                    {filteredProfiles.map((profile) => (
+                      <ProfileRow
+                        key={profile.id}
+                        profile={profile}
+                        isSelected={selectedForRun.has(profile.id)}
+                        isEngaging={engagingProfiles.has(profile.id)}
+                        isLoggingIn={loggingInProfiles.has(profile.id)}
+                        isChangingAvatar={changingAvatarProfiles.has(profile.id)}
+                        isAddingFavoriteMusic={addingFavoriteMusicProfiles.has(profile.id)}
+                        {...commonProfileProps}
+                      />
+                    ))}
+                  </div>
+                );
+              })()}
 
               {profiles.length === 0 && (
                 <div style={{
@@ -3569,6 +3903,14 @@ const App = () => {
         isOpen={isStatsModalOpen}
         profileIds={statsProfileIds}
         onClose={() => setIsStatsModalOpen(false)}
+      />
+
+      {/* Music Check Modal */}
+      <MusicCheckModal
+        isOpen={isMusicCheckModalOpen}
+        profileId={musicCheckProfile?.id}
+        profileName={musicCheckProfile?.name}
+        onClose={() => setIsMusicCheckModalOpen(false)}
       />
 
       {/* Flash Toast Message */}

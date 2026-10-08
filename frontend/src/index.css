@@ -190,7 +190,12 @@ h1, h2, h3 { font-family: var(--display); letter-spacing: -0.02em; }
   box-shadow: 0 8px 24px -10px rgba(255, 63, 182, 0.8);
 }
 
-.btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+/* Không dùng filter: brightness() -- filter (khác none) tạo stacking context
+   mới, nhốt luôn tooltip ::after của nút bên trong lúc đang hover, đúng lúc
+   cần nó hiện ra nhất. Sáng lên bằng cách trộn gradient với trắng thay thế. */
+.btn-primary:hover:not(:disabled) {
+  background: linear-gradient(145deg, color-mix(in srgb, var(--pink) 85%, white), color-mix(in srgb, var(--indigo) 85%, white));
+}
 
 .btn-secondary {
   background: rgba(255, 255, 255, 0.04);
@@ -243,6 +248,107 @@ h1, h2, h3 { font-family: var(--display); letter-spacing: -0.02em; }
   cursor: not-allowed;
   filter: none;
   box-shadow: none;
+}
+
+/* Nút chỉ-icon: thanh công cụ thu gọn còn mỗi icon, tên nút chuyển vào
+   tooltip hiện khi hover thay vì chiếm chỗ ngang hàng. */
+.icon-btn {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  gap: 0;
+  /* Thanh công cụ (.icon-toolbar) không tự bẻ dòng nữa -- nó di chuyển
+     nguyên khối xuống hàng dưới khi hết chỗ, thay vì để một nút lẻ tách ra
+     rơi xuống một mình. flex-shrink: 0 giữ từng icon đúng kích thước thay vì
+     bị bóp nhỏ khi cả khối bị ép hẹp lại. */
+  flex-shrink: 0;
+  justify-content: center;
+}
+
+/* opacity trên chính nút disabled (từ .btn:disabled) tạo stacking context mới,
+   nhốt luôn tooltip ::after của nó bên trong -- tooltip vẫn có z-index cao
+   nhưng không còn "thoát" ra để đè lên nội dung phía sau nút (card, hàng kế
+   tiếp) được nữa, nên bị che dù về mặt DOM nó vẫn render phía trên. Trả nút
+   về opacity: 1 để nó không tạo stacking context riêng.
+
+   Vẫn cần trông "tắt" như trước: phủ một lớp voan tối bằng ::before (background
+   thường, không phải opacity) lên trọn nút, kể cả nền gradient của btn-primary
+   -- ::before không đụng vào thuộc tính opacity nên không tạo stacking context
+   mới, tooltip vẫn thoát ra bình thường. */
+.icon-btn:disabled {
+  opacity: 1;
+}
+
+.icon-btn:disabled::before {
+  content: '';
+  position: absolute;
+  /* inset: 0 chỉ phủ tới mép padding-box, chừa lại viền 1px (border-color
+     trong suốt) hở ra nền gradient bên dưới -- một vòng sáng mảnh quanh nút.
+     Lùi thêm 1px để voan phủ luôn qua viền. */
+  inset: -1px;
+  border-radius: inherit;
+  background: rgba(7, 8, 12, 0.6);
+  pointer-events: none;
+}
+
+.icon-btn:disabled svg {
+  opacity: 0.6;
+}
+
+/* Tooltip CSS thuần, không cần thư viện: đọc tên nút từ data-tooltip.
+   Dùng cho mọi nút chỉ-icon, kể cả khi disabled (:hover vẫn khớp trên nút
+   disabled) để còn giải thích được vì sao nút đang tắt. */
+[data-tooltip] {
+  position: relative;
+}
+
+[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  /* Thanh công cụ này luôn nằm sát mép trên trang, không đủ chỗ để tooltip
+     bung lên trên -- nó bị cắt bởi mép viewport. Bung xuống dưới nút thay
+     vì lên trên, vì phía dưới luôn còn cả một hàng nội dung.
+
+     Neo theo mép PHẢI của nút (không left:50%) vì cả thanh công cụ này nằm
+     sát mép phải trang -- tooltip của các nút cuối hàng canh giữa sẽ tràn ra
+     ngoài viewport. Lớn dần sang trái luôn còn chỗ vì bên trái là cả hàng nút. */
+  top: calc(100% + 9px);
+  right: 0;
+  width: max-content;
+  max-width: 220px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-align: center;
+  white-space: normal;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+  transform: translateY(-4px);
+  box-shadow: 0 14px 28px -14px rgba(0, 0, 0, 0.7);
+  z-index: 50;
+}
+
+/* Nút đứng ở ĐẦU hàng (vd. nút Chạy trước "Giới hạn upload") thì neo phải sẽ
+   đẩy tooltip ra ngoài mép trái khi sidebar thu gọn. Neo trái, lớn dần sang
+   phải, vì bên phải luôn còn cả hàng tuỳ chọn chạy. */
+.tooltip-left[data-tooltip]::after {
+  right: auto;
+  left: 0;
+}
+
+[data-tooltip]:hover::after,
+[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
 }
 
 /* ── Ô nhập ───────────────────────────────────────────────────────────── */

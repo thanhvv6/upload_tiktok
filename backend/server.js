@@ -41,6 +41,11 @@ import {
     resolveDeletableVideoFolders,
     syncProfileFolderOnGroupChange
 } from './profile-folder.js';
+import {
+    archiveUploadedVideo,
+    migrateProfileArchivesToGroupFolders,
+    moveProfileArchiveOnGroupChange
+} from './archive-folder.js';
 import { createProfileRecord } from './profile-store.js';
 import {
     parseMusicList,
@@ -94,6 +99,7 @@ const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
 const EXTENSIONS_DIR = path.join(__dirname, '..', 'extensions');
 const DUMMY_VIDEOS_DIR = path.join(__dirname, '..', 'dummy_videos');
 const AVATARS_DIR = path.join(DB_DIR, 'avatars');
+const LIST_MUSIC_PATH = path.join(__dirname, '..', 'list-music.txt');
 
 // Ensure directories exist
 if (!fs.existsSync(DB_DIR)) fs.mkdirSync(DB_DIR);
@@ -1480,19 +1486,36 @@ app.patch('/api/profiles/:id', (req, res) => {
     const profileId = req.params.id;
 
     // Check if profile exists
-    const currentProfile = db.prepare('SELECT name FROM profiles WHERE id = ?').get(profileId);
+    const currentProfile = db.prepare('SELECT name, group_id FROM profiles WHERE id = ?').get(profileId);
     if (!currentProfile) return res.status(404).json({ error: 'Profile not found' });
 
     if ('group_id' in req.body) {
         const normalizedGroupId = normalizeGroupId(req.body.group_id);
         if (normalizedGroupId !== undefined) {
             try {
+                const oldGroupName = currentProfile.group_id
+                    ? getGroupById(db, currentProfile.group_id)?.name ?? null
+                    : null;
+
                 // Also carries the video folder over to the new group.
                 syncProfileFolderOnGroupChange(db, {
                     profileId,
                     groupId: normalizedGroupId,
                     uploadsDir: UPLOADS_DIR
                 });
+
+                // The uploads/ folder above only holds pending videos -- videos
+                // already posted and archived under old_videos/ don't follow
+                // the group change on their own, so bring them along too.
+                const newGroupName = normalizedGroupId
+                    ? getGroupById(db, normalizedGroupId)?.name ?? null
+                    : null;
+                moveProfileArchiveOnGroupChange(
+                    getConfig('archiveFolder', DEFAULT_ARCHIVE_DIR),
+                    oldGroupName,
+                    newGroupName,
+                    currentProfile.name
+                );
             } catch (err) {
                 console.error('Move profile folder error:', err);
                 return res
@@ -1621,7 +1644,8 @@ app.patch('/api/groups/:id', (req, res) => {
         renameGroupWithFolder(db, {
             id: req.params.id,
             name: req.body.name,
-            uploadsDir: UPLOADS_DIR
+            uploadsDir: UPLOADS_DIR,
+            archiveRoot: getConfig('archiveFolder', DEFAULT_ARCHIVE_DIR)
         });
         res.json({ success: true });
     } catch (err) {
@@ -1809,6 +1833,7 @@ const engagingProfiles = new Map(); // profileId -> { browser, stop: boolean }
 const loggingInProfiles = new Map(); // profileId -> { browser, stop, stats }
 const avatarChangingProfiles = new Set();
 const addingFavoriteMusicProfiles = new Set(); // profileId set — prevents concurrent favorite music operations
+const checkingMusicProfiles = new Set(); // profileId set — prevents concurrent "check music" jobs
 
 app.post('/api/upload_new_video', async (req, res) => {
     const { video_id, channel_id, profile_id, profile_name } = req.body;
@@ -3295,17 +3320,17 @@ app.post('/api/change-avatar', async (req, res) => {
  * kiếm, gõ tên bài mới và bấm sao ở kết quả đầu. Khâu đợi video mồi xử lý xong
  * mất tới vài phút, nên mở lại phiên cho từng bài sẽ tốn gấp nhiều lần.
  */
-async function addFavoriteMusic(profile, searchTerms) {
-    const profileId = profile.id;
+/**
+ * Mở panel Sounds bằng một video dummy: bật browser, upload video từ
+ * dummy_videos/, chờ xử lý xong rồi bấm Sounds. Dùng chung cho mọi luồng chỉ
+ * cần soi panel tìm nhạc mà không đăng video thật (favorite nhạc, check nhạc)
+ * — đóng browser ở cuối là đủ để TikTok bỏ bản nháp, không cần bấm huỷ.
+ *
+ * Ném lỗi khi một bước thất bại (thay vì âm thầm return như bản gốc từng làm)
+ * và tự đóng browser trước khi ném, để chỗ gọi chỉ cần một try/catch/finally.
+ */
+async function openSoundsSearchPanel(profile, log) {
     const userDataDir = path.join(PROFILES_DIR, profile.name);
-
-    const log = (msg) => {
-        const entry = `[${new Date().toISOString()}] [${profile.name}][FAV-MUSIC] ${msg}\n`;
-        console.log(entry.trim());
-        try {
-            fs.appendFileSync(path.join(__dirname, 'automation.log'), entry);
-        } catch (e) {}
-    };
 
     // Find a dummy video to upload
     let videoPath = null;
@@ -3315,14 +3340,12 @@ async function addFavoriteMusic(profile, searchTerms) {
             return ['.mp4', '.mov', '.avi', '.mkv', '.webm'].includes(ext);
         });
         if (dummyFiles.length === 0) {
-            log('ERROR: No video found in dummy_videos folder. Please add a video file to dummy_videos/');
-            return;
+            throw new Error('No video found in dummy_videos folder. Please add a video file to dummy_videos/');
         }
         videoPath = path.join(DUMMY_VIDEOS_DIR, dummyFiles[0]);
         log(`Using dummy video: ${dummyFiles[0]}`);
     } catch (e) {
-        log(`ERROR reading dummy_videos folder: ${e.message}`);
-        return;
+        throw new Error(`Reading dummy_videos folder failed: ${e.message}`);
     }
 
     const browserOptions = {
@@ -3336,10 +3359,6 @@ async function addFavoriteMusic(profile, searchTerms) {
 
     const browser = await chromium.launchPersistentContext(userDataDir, browserOptions);
     await injectProfileCookies(browser, profile);
-    addingFavoriteMusicProfiles.add(profileId);
-    db.prepare("UPDATE profiles SET status = ? WHERE id = ?").run('adding_favorite_music', profileId);
-
-    log(`Favoriting ${searchTerms.length} song(s): ${searchTerms.map((t) => `"${t}"`).join(', ')}`);
 
     try {
         const page = await browser.newPage();
@@ -3372,8 +3391,7 @@ async function addFavoriteMusic(profile, searchTerms) {
         }
 
         if (!initialized) {
-            log('ERROR: Upload page components not found.');
-            return;
+            throw new Error('Upload page components not found.');
         }
 
         // Step 2: Upload the dummy video
@@ -3433,8 +3451,7 @@ async function addFavoriteMusic(profile, searchTerms) {
         }
 
         if (!uploaded) {
-            log('ERROR: Could not upload dummy video.');
-            return;
+            throw new Error('Could not upload dummy video.');
         }
 
         // Step 3: Wait for upload UI to appear, then wait for processing to complete
@@ -3486,9 +3503,8 @@ async function addFavoriteMusic(profile, searchTerms) {
         }
 
         if (!soundsBtn) {
-            log('ERROR: Sounds button not found or still disabled after processing wait');
             await page.screenshot({ path: path.join(__dirname, `debug_${profile.name}_no_sounds.png`) }).catch(() => null);
-            return;
+            throw new Error('Sounds button not found or still disabled after processing wait');
         }
 
         log('Clicking enabled Sounds button...');
@@ -3521,13 +3537,40 @@ async function addFavoriteMusic(profile, searchTerms) {
         }
 
         if (!searchInput) {
-            log('ERROR: Search input not found in Sounds panel');
             await page.screenshot({ path: path.join(__dirname, `debug_${profile.name}_no_search.png`) }).catch(() => null);
-            return;
+            throw new Error('Search input not found in Sounds panel');
         }
 
         log('Sounds panel ready. Waiting 4 seconds for UI stability before typing...');
         await page.waitForTimeout(4000);
+
+        return { browser, page, searchInput };
+    } catch (err) {
+        await browser.close().catch(() => null);
+        throw err;
+    }
+}
+
+async function addFavoriteMusic(profile, searchTerms) {
+    const profileId = profile.id;
+
+    const log = (msg) => {
+        const entry = `[${new Date().toISOString()}] [${profile.name}][FAV-MUSIC] ${msg}\n`;
+        console.log(entry.trim());
+        try {
+            fs.appendFileSync(path.join(__dirname, 'automation.log'), entry);
+        } catch (e) {}
+    };
+
+    addingFavoriteMusicProfiles.add(profileId);
+    db.prepare("UPDATE profiles SET status = ? WHERE id = ?").run('adding_favorite_music', profileId);
+    log(`Favoriting ${searchTerms.length} song(s): ${searchTerms.map((t) => `"${t}"`).join(', ')}`);
+
+    let browser = null;
+    try {
+        const panel = await openSoundsSearchPanel(profile, log);
+        browser = panel.browser;
+        const { page, searchInput } = panel;
 
         // Step 6: Lưu yêu thích từng bài, dùng lại panel Sounds đang mở.
         // Một bài hỏng — không ra kết quả, không bấm được sao — chỉ làm hỏng
@@ -3672,7 +3715,7 @@ async function addFavoriteMusic(profile, searchTerms) {
         throw err;
     } finally {
         addingFavoriteMusicProfiles.delete(profileId);
-        await browser.close().catch(() => null);
+        if (browser) await browser.close().catch(() => null);
         db.prepare("UPDATE profiles SET status = 'idle' WHERE id = ?").run(profileId);
         log('Favorite music session ended, browser closed.');
     }
@@ -3730,53 +3773,31 @@ function listProfileVideos(profile) {
 }
 
 // Video đăng xong được chuyển vào kho lưu thay vì xoá hẳn. Kho nằm NGOÀI thư
-// mục video, gom theo kênh rồi tới ngày: old_videos/<kênh>/<ngày>/<file>. Mở
-// thư mục một kênh là thấy hôm nào kênh đó đã đăng những bài nào, và vì kho
-// không nằm trong thư mục video nên lượt chạy sau không bao giờ nhặt lại chúng.
+// mục video, gom theo nhóm rồi tới kênh rồi tới ngày:
+// old_videos/<nhóm>/<kênh>/<ngày>/<file> (kênh không thuộc nhóm nào thì bỏ cấp
+// nhóm: old_videos/<kênh>/<ngày>/<file>). Mở thư mục một kênh là thấy hôm nào
+// kênh đó đã đăng những bài nào, và vì kho không nằm trong thư mục video nên
+// lượt chạy sau không bao giờ nhặt lại chúng. Cấu trúc và các hàm build/di
+// chuyển đường dẫn nằm ở archive-folder.js.
 //
 // Chỗ đặt kho là TẠM THỜI theo yêu cầu: hiện gửi sang dự án tiktok_receiver.
 // Đổi chỗ mà không phải sửa code thì ghi khoá `archiveFolder` qua
 // POST /api/config; giá trị dưới đây chỉ là mặc định khi khoá đó chưa có.
 const DEFAULT_ARCHIVE_DIR = path.join(os.homedir(), 'tiktok_receiver', 'old_videos');
 
-// Tên kênh đi thẳng vào đường dẫn nên phải chặn ký tự tách thư mục: một profile
-// đặt tên có dấu "/" sẽ khiến file rơi ra ngoài kho thay vì tạo thư mục con.
-function safeFolderName(name) {
-    const cleaned = String(name || '').replace(/[/\\]/g, '_').trim();
-    return cleaned === '' || cleaned === '.' || cleaned === '..' ? 'unknown' : cleaned;
-}
-
-function archiveFolderForProfile(profileName, when = new Date()) {
-    const root = getConfig('archiveFolder', DEFAULT_ARCHIVE_DIR);
-    const day = `${when.getFullYear()}-${String(when.getMonth() + 1).padStart(2, '0')}-${String(when.getDate()).padStart(2, '0')}`;
-    return path.join(root, safeFolderName(profileName), day);
-}
-
-// Trả về đường dẫn file trong kho, hoặc ném lỗi cho phía gọi ghi log. Trùng tên
-// thì thêm hậu tố chứ không đè: file đang nằm trong kho cũng là video thật đã
-// đăng, đè lên là mất hẳn.
-function archiveUploadedVideo(videoPath, profileName) {
-    const destDir = archiveFolderForProfile(profileName);
-    fs.mkdirSync(destDir, { recursive: true });
-
-    const ext = path.extname(videoPath);
-    const base = path.basename(videoPath, ext);
-    let dest = path.join(destDir, `${base}${ext}`);
-    for (let n = 2; fs.existsSync(dest); n++) {
-        dest = path.join(destDir, `${base}_${n}${ext}`);
+// Một lần duy nhất mỗi lần khởi động (vô hại khi lặp lại): kênh nào đã có
+// nhóm nhưng kho vẫn còn nằm ở cấu trúc phẳng cũ (trước khi có cấp nhóm) thì
+// dời vào đúng old_videos/<nhóm>/<kênh>.
+try {
+    const migratedArchives = migrateProfileArchivesToGroupFolders(
+        db,
+        getConfig('archiveFolder', DEFAULT_ARCHIVE_DIR)
+    );
+    if (migratedArchives > 0) {
+        console.log(`Migrated ${migratedArchives} profile archive folder(s) under their group in old_videos/`);
     }
-
-    try {
-        fs.renameSync(videoPath, dest);
-    } catch (err) {
-        // Kho giờ nằm ngoài thư mục video nên hai bên hoàn toàn có thể khác ổ
-        // đĩa, mà rename(2) không qua được ranh giới ổ; chép rồi xoá là đường
-        // duy nhất còn lại.
-        if (err.code !== 'EXDEV') throw err;
-        fs.copyFileSync(videoPath, dest);
-        fs.unlinkSync(videoPath);
-    }
-    return dest;
+} catch (err) {
+    console.error('Migrate profile archive folders error:', err);
 }
 
 // Một hàng đợi đăng duy nhất cho MỌI đường vào: nút chạy hàng loạt lẫn nút START
@@ -4870,6 +4891,115 @@ async function addSoundBySearch(page, log, searchInput, searchTerm) {
     );
 }
 
+/**
+ * Giống addSoundBySearch nhưng chỉ để KIỂM TRA khớp, không bấm nút cộng.
+ * Dùng cho tính năng "Check nhạc": chạy qua nguyên danh sách list-music.txt
+ * trên một panel Sounds đang mở, ghi lại bài nào tìm thấy mà không đụng vào
+ * video thật (không gắn nhạc, không đổi trạng thái draft).
+ */
+async function checkSoundBySearch(page, log, searchInput, searchTerm) {
+    let lastSeen = '(no results at all)';
+
+    for (let attempt = 1; attempt <= SOUND_SEARCH_ATTEMPTS; attempt++) {
+        // Luôn xoá trước khi gõ: khác với addSoundBySearch (chỉ xoá khi retry),
+        // ở đây ô tìm kiếm còn giữ từ khoá của bài NGAY TRƯỚC trong danh sách.
+        await clearSoundSearch(page, searchInput);
+
+        await searchInput.focus();
+        await searchInput.click();
+        await page.keyboard.type(searchTerm, { delay: 30 });
+        await page.waitForTimeout(2000);
+        await page.keyboard.press('Enter');
+        log(`Searching for: "${searchTerm}"`);
+        await page.waitForTimeout(1000);
+
+        await page.waitForSelector(
+            'div[role="listitem"][data-item-id], .MusicPanelSearchResultList__empty',
+            { timeout: 30000 }
+        ).catch(() => log('Wait for search results timed out. Reading whatever is on screen...'));
+        await page.waitForTimeout(2000);
+
+        const items = await readSoundItems(page);
+        const match = items.find((item) => musicEntryMatches(searchTerm, item.title, item.desc));
+
+        if (match) {
+            log(`Matched result #${match.index + 1}: "${match.title}" — ${match.desc}`);
+            return { found: true, matchedTitle: match.title, matchedDesc: match.desc };
+        }
+
+        lastSeen = items.length === 0
+            ? '(no results at all)'
+            : items.slice(0, 5).map((it) => `"${it.title}" — ${it.desc}`).join(' | ');
+        log(`Attempt ${attempt}/${SOUND_SEARCH_ATTEMPTS}: ${items.length} result(s), none matching. Saw: ${lastSeen}`);
+    }
+
+    log(`No result matches "${searchTerm}" after ${SOUND_SEARCH_ATTEMPTS} attempts. Saw: ${lastSeen}`);
+    return { found: false, lastSeen };
+}
+
+/**
+ * Chạy "Check nhạc": mở panel Sounds bằng một video dummy, rồi tìm lần lượt
+ * từng bài trong `songs` để xem TikTok có khớp được không. Không gắn nhạc,
+ * không đăng — đóng browser ở cuối là bỏ luôn bản nháp.
+ */
+async function runMusicCheck(profile, songs, jobId) {
+    const profileId = profile.id;
+
+    const log = (msg) => {
+        const entry = `[${new Date().toISOString()}] [${profile.name}][MUSIC-CHECK] ${msg}\n`;
+        console.log(entry.trim());
+        try {
+            fs.appendFileSync(path.join(__dirname, 'automation.log'), entry);
+        } catch (e) {}
+    };
+
+    checkingMusicProfiles.add(profileId);
+    db.prepare("UPDATE profiles SET status = ? WHERE id = ?").run('checking_music', profileId);
+    log(`Checking ${songs.length} song(s) from list-music.txt`);
+
+    let browser = null;
+    try {
+        const panel = await openSoundsSearchPanel(profile, log);
+        browser = panel.browser;
+        const { page, searchInput } = panel;
+
+        pushEvent(jobId, { type: 'progress', profileId, done: 0, total: songs.length });
+
+        for (let i = 0; i < songs.length; i++) {
+            if (isAborted(jobId)) {
+                log('Job aborted');
+                break;
+            }
+
+            const song = songs[i];
+            log(`[${i + 1}/${songs.length}] Checking "${song}"...`);
+            const result = await checkSoundBySearch(page, log, searchInput, song);
+
+            pushEvent(jobId, {
+                type: 'song',
+                profileId,
+                index: i,
+                song,
+                found: result.found,
+                matchedTitle: result.matchedTitle || null,
+                matchedDesc: result.matchedDesc || null,
+            });
+            pushEvent(jobId, { type: 'progress', profileId, done: i + 1, total: songs.length });
+        }
+
+        markProfileDone(jobId, profileId);
+        log('Music check finished.');
+    } catch (err) {
+        log(`Music check error: ${err.message}`);
+        markError(jobId, profileId, err.message);
+    } finally {
+        checkingMusicProfiles.delete(profileId);
+        if (browser) await browser.close().catch(() => null);
+        db.prepare("UPDATE profiles SET status = 'idle' WHERE id = ?").run(profileId);
+        log('Music check session ended, browser closed.');
+    }
+}
+
 async function uploadVideo(profile, videoFolder, videos, limitUploads = false, uploadLimitCount = 0, forceUploadAll = false) {
     const userDataDir = path.join(PROFILES_DIR, profile.name);
     let uploadedCount = 0;
@@ -4891,6 +5021,11 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
     const musicList = parseMusicList(musicRow.music_search ?? profile.music_search);
     let musicCursor = Number(musicRow.music_index) > 0 ? Math.floor(Number(musicRow.music_index)) : 0;
     if (musicList.length > 0) musicCursor %= musicList.length;
+
+    // Đọc lại tên nhóm từ DB vì cùng lý do với danh sách nhạc ở trên: `profile`
+    // có thể là bản chụp cũ từ lúc job xếp hàng, còn kho lưu cần đúng nhóm
+    // hiện tại để không lệch khỏi cấu trúc old_videos/<nhóm>/<kênh>.
+    const archiveGroupName = profile.group_id ? getGroupById(db, profile.group_id)?.name ?? null : null;
 
     const browserOptions = {
         headless: false,
@@ -5842,7 +5977,12 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
 
                 try {
                     if (fs.existsSync(videoPath)) {
-                        const archivedPath = archiveUploadedVideo(videoPath, profile.name);
+                        const archivedPath = archiveUploadedVideo(
+                            videoPath,
+                            getConfig('archiveFolder', DEFAULT_ARCHIVE_DIR),
+                            archiveGroupName,
+                            profile.name
+                        );
                         log(`SUCCESS: Moved ${videoFileName} to ${archivedPath} after upload.`);
                     }
                 } catch (err) {
@@ -7792,6 +7932,92 @@ app.get('/api/stats/download/:jobId', async (req, res) => {
 
 // DELETE /api/stats/cancel/:jobId
 app.delete('/api/stats/cancel/:jobId', (req, res) => {
+  cancelJob(req.params.jobId);
+  res.json({ ok: true });
+});
+
+// POST /api/music-check/start — check toàn bộ list-music.txt trên một profile
+app.post('/api/music-check/start', (req, res) => {
+  const { profileId } = req.body;
+  if (!profileId) return res.status(400).json({ error: 'Profile ID is required' });
+
+  const profile = db.prepare('SELECT * FROM profiles WHERE id = ?').get(profileId);
+  if (!profile) return res.status(404).json({ error: 'Profile not found' });
+
+  if (runningProfiles.has(profileId) || processingProfiles.has(profileId) || queuedProfileIds.has(profileId)) {
+    return res.status(400).json({ error: 'Profile đang chạy automation hoặc xử lý video' });
+  }
+  if (avatarChangingProfiles.has(profileId)) {
+    return res.status(400).json({ error: 'Profile đang đổi avatar' });
+  }
+  if (addingFavoriteMusicProfiles.has(profileId)) {
+    return res.status(400).json({ error: 'Profile đang lưu nhạc yêu thích' });
+  }
+  if (checkingMusicProfiles.has(profileId)) {
+    return res.status(400).json({ error: 'Profile đang check nhạc rồi' });
+  }
+
+  let songs;
+  try {
+    const text = fs.readFileSync(LIST_MUSIC_PATH, 'utf8');
+    songs = parseMusicList(text);
+  } catch (e) {
+    return res.status(500).json({ error: `Không đọc được list-music.txt: ${e.message}` });
+  }
+  if (songs.length === 0) {
+    return res.status(400).json({ error: 'list-music.txt trống hoặc không có bài nào' });
+  }
+
+  const jobId = createJob([profileId]);
+  res.json({ jobId, songs });
+
+  (async () => {
+    await runMusicCheck(profile, songs, jobId);
+    markAllDone(jobId);
+  })().catch((err) => {
+    console.error(`[${profile.name}] Music check failed:`, err.message);
+    markAllDone(jobId);
+  });
+});
+
+// GET /api/music-check/stream/:jobId — SSE, cùng dạng với /api/stats/stream
+app.get('/api/music-check/stream/:jobId', (req, res) => {
+  const { jobId } = req.params;
+  const job = getJob(jobId);
+  if (!job) return res.status(404).json({ error: 'Job not found' });
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  if (job.status === 'done' || job.status === 'cancelled') {
+    res.write(`data: ${JSON.stringify({ type: 'all_done' })}\n\n`);
+    res.end();
+    return;
+  }
+
+  addClient(jobId, res);
+
+  const heartbeat = setInterval(() => {
+    try { res.write(': ping\n\n'); } catch { clearInterval(heartbeat); }
+  }, 20000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    removeClient(jobId, res);
+  });
+});
+
+// GET /api/music-check/status/:jobId — polling fallback
+app.get('/api/music-check/status/:jobId', (req, res) => {
+  const job = getJob(req.params.jobId);
+  if (!job) return res.status(404).json({ error: 'Job not found' });
+  res.json({ status: job.status });
+});
+
+// DELETE /api/music-check/cancel/:jobId
+app.delete('/api/music-check/cancel/:jobId', (req, res) => {
   cancelJob(req.params.jobId);
   res.json({ ok: true });
 });
