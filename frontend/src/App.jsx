@@ -713,6 +713,8 @@ const App = () => {
   const [musicEditValue, setMusicEditValue] = useState('');
   const [limitUploads, setLimitUploads] = useState(false);
   const [uploadLimitCount, setUploadLimitCount] = useState(1);
+  const [loopRuns, setLoopRuns] = useState(false);
+  const [loopRounds, setLoopRounds] = useState(0);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [isImportFolderModalOpen, setIsImportFolderModalOpen] = useState(false);
   const [isExportFolderModalOpen, setIsExportFolderModalOpen] = useState(false);
@@ -1160,7 +1162,9 @@ const App = () => {
           profileIds, 
           runMode: bulkRunMode,
           limitUploads,
-          uploadLimitCount
+          uploadLimitCount,
+          loop: limitUploads && loopRuns,
+          loopRounds
         });
         const started = res.data?.count ?? profileIds.length;
         const skipNote = describeSkipped(res.data?.skipped);
@@ -1178,6 +1182,20 @@ const App = () => {
       setMessage({ type: 'error', text: skipNote ? `${base} — ${skipNote}` : base });
     }
     setIsLoading(false);
+  };
+
+  const stopAutomation = async () => {
+    try {
+      const res = await axios.post('/api/stop');
+      const { cleared = 0, running = 0 } = res.data || {};
+      setMessage({
+        type: 'info',
+        text: `Đã dừng: bỏ ${cleared} profile đang chờ; ${running} profile đang chạy sẽ dừng sau khi xong video hiện tại.`
+      });
+      setTimeout(() => setMessage(null), 8000);
+    } catch (err) {
+      setMessage({ type: 'error', text: err.response?.data?.error || 'Không dừng được' });
+    }
   };
 
   const toggleProfileSelectedForRun = (id) => {
@@ -2197,28 +2215,36 @@ const App = () => {
                 >
                   {isLoading ? <RefreshCw className="animate-pulse" size={18} /> : <Play fill="white" size={18} />}
                 </button>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', height: '38px', padding: '0 12px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)', userSelect: 'none', whiteSpace: 'nowrap' }}>
+                <button
+                  className="btn icon-btn tooltip-left"
+                  onClick={stopAutomation}
+                  data-tooltip="Dừng — bỏ hàng đợi, ngắt vòng lặp; profile đang chạy dừng sau video hiện tại"
+                  aria-label="Dừng"
+                >
+                  <StopCircle size={18} />
+                </button>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', height: '38px', padding: '0 10px 0 12px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)', userSelect: 'none', whiteSpace: 'nowrap', cursor: 'pointer' }}>
                   <input
                     type="checkbox"
                     checked={limitUploads}
                     onChange={(e) => setLimitUploads(e.target.checked)}
                     style={{ width: '16px', height: '16px', accentColor: 'var(--primary)', cursor: 'pointer' }}
                   />
-                  <span style={{ fontSize: '0.8rem', fontWeight: '600', color: 'white' }}>Giới hạn upload</span>
+                  <span style={{ fontSize: '0.8rem', fontWeight: '600', color: 'white' }}>Giới hạn</span>
+                  {limitUploads && (
+                    <>
+                      <input
+                        type="number"
+                        className="input"
+                        style={{ padding: '0 6px', height: '26px', width: '48px', textAlign: 'center', fontSize: '0.8rem', borderRadius: '8px' }}
+                        min="1"
+                        value={uploadLimitCount}
+                        onChange={(e) => setUploadLimitCount(parseInt(e.target.value) || 1)}
+                      />
+                      <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>video</span>
+                    </>
+                  )}
                 </label>
-                {limitUploads && (
-                  <>
-                    <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Số video</span>
-                    <input
-                      type="number"
-                      className="input"
-                      style={{ padding: '8px 10px', height: '38px', width: '64px' }}
-                      min="1"
-                      value={uploadLimitCount}
-                      onChange={(e) => setUploadLimitCount(parseInt(e.target.value) || 1)}
-                    />
-                  </>
-                )}
                 <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Kiểu chạy</span>
                 <select
                   className="input"
@@ -2229,6 +2255,32 @@ const App = () => {
                   <option value="parallel">Cùng lúc</option>
                   <option value="sequential">Tuần tự</option>
                 </select>
+                <label
+                  title={limitUploads ? 'Hết lượt thì quay lại chạy tiếp. Số vòng 0 = tới khi hết video' : 'Bật "Giới hạn" để dùng vòng lặp'}
+                  style={{ display: 'flex', alignItems: 'center', gap: '8px', height: '38px', padding: '0 10px 0 12px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)', userSelect: 'none', whiteSpace: 'nowrap', cursor: limitUploads ? 'pointer' : 'not-allowed', opacity: limitUploads ? 1 : 0.5 }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={limitUploads && loopRuns}
+                    disabled={!limitUploads}
+                    onChange={(e) => setLoopRuns(e.target.checked)}
+                    style={{ width: '16px', height: '16px', accentColor: 'var(--primary)', cursor: 'inherit' }}
+                  />
+                  <span style={{ fontSize: '0.8rem', fontWeight: '600', color: 'white' }}>Vòng lặp</span>
+                  {limitUploads && loopRuns && (
+                    <>
+                      <input
+                        type="number"
+                        className="input"
+                        style={{ padding: '0 6px', height: '26px', width: '48px', textAlign: 'center', fontSize: '0.8rem', borderRadius: '8px' }}
+                        min="0"
+                        value={loopRounds}
+                        onChange={(e) => setLoopRounds(Math.max(0, parseInt(e.target.value) || 0))}
+                      />
+                      <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{loopRounds === 0 ? 'vòng · tới hết video' : 'vòng'}</span>
+                    </>
+                  )}
+                </label>
 
                 <div
                   style={{

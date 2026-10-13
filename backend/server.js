@@ -2986,7 +2986,7 @@ app.post('/api/upload-profile', async (req, res) => {
 
 
 app.post('/api/start', async (req, res) => {
-    const { profileId, profileIds, runMode, limitUploads, uploadLimitCount } = req.body;
+    const { profileId, profileIds, runMode, limitUploads, uploadLimitCount, loop, loopRounds } = req.body;
 
     if (profileId) {
         const profile = db.prepare('SELECT * FROM profiles WHERE id = ?').get(profileId);
@@ -3036,13 +3036,38 @@ app.post('/api/start', async (req, res) => {
         }
 
         const mode = runMode === 'sequential' ? 'sequential' : 'parallel';
-        if (mode === 'sequential') {
+        // Vòng lặp chỉ có nghĩa khi đang giới hạn số video mỗi lượt.
+        const loopEnabled = !!loop && !!limitUploads && Number(uploadLimitCount) > 0;
+        if (loopEnabled) {
+            runLoopRounds(runnable.map((p) => p.id), mode, Number(uploadLimitCount), Math.floor(Number(loopRounds)) || 0)
+                .catch((err) => console.error('Loop execution error:', err));
+        } else if (mode === 'sequential') {
             runAllSequential(runnable, !!limitUploads, Number(uploadLimitCount) || 0).catch((err) => console.error('Sequential execution error:', err));
         } else {
             runAllParallel(runnable, !!limitUploads, Number(uploadLimitCount) || 0);
         }
-        return res.json({ status: 'started', count: runnable.length, runMode: mode, skipped });
+        return res.json({ status: 'started', count: runnable.length, runMode: mode, loop: loopEnabled, skipped });
     }
+});
+
+// Dừng mềm: xoá hàng đợi, ngắt vòng lặp, và các profile đang chạy xong nốt
+// video hiện tại rồi thôi. Không đóng trình duyệt giữa chừng vì đóng lúc đang
+// bấm Post có thể để lại video đăng dở hoặc đăng trùng.
+app.post('/api/stop', (req, res) => {
+    stopGeneration++;
+    const dropped = uploadQueue.splice(0, uploadQueue.length);
+    for (const job of dropped) {
+        queuedProfileIds.delete(job.profile.id);
+        setProfileStatus(job.profile.id, 'idle');
+        if (job.onDone) job.onDone();
+    }
+    // Lượt tuần tự giữ chỗ trong queuedProfileIds dù chưa đẩy job vào hàng đợi.
+    for (const id of [...queuedProfileIds]) {
+        if (!runningProfiles.has(id)) setProfileStatus(id, 'idle');
+        queuedProfileIds.delete(id);
+    }
+    console.log(`[stop] Cleared ${dropped.length} queued job(s); ${runningProfiles.size} running profile(s) will stop after the current video`);
+    res.json({ status: 'stopping', cleared: dropped.length, running: runningProfiles.size });
 });
 
 app.post('/api/open-profile', async (req, res) => {
@@ -3805,6 +3830,10 @@ try {
 // riêng, nên bấm START vài card liên tiếp là mở vượt maxConcurrency trình duyệt
 // cùng lúc -- đúng cảnh 4 Chromium chạy song song trong khi cấu hình để 3.
 const uploadQueue = [];
+// Mỗi lần bấm Dừng tăng số này. Các lượt đang chạy / vòng lặp chụp giá trị lúc
+// bắt đầu và tự thoát khi thấy nó đã đổi, nên bấm Dừng rồi bấm Chạy lại ngay
+// cũng không làm lượt cũ sống lại.
+let stopGeneration = 0;
 const queuedProfileIds = new Set();
 let activeUploadCount = 0;
 
@@ -3887,8 +3916,10 @@ async function runAllSequential(profilesToRun, limitUploads = false, uploadLimit
         queuedProfileIds.add(profile.id);
         setProfileStatus(profile.id, 'queued');
     }
+    const gen = stopGeneration;
     try {
         for (const profile of pending) {
+            if (gen !== stopGeneration) break;
             // Đã có người bấm START vượt hàng cho profile này thì bỏ qua.
             if (!queuedProfileIds.has(profile.id)) continue;
             // Vẫn đi qua hàng đợi chung để lượt tuần tự không cộng thêm một
@@ -3901,6 +3932,56 @@ async function runAllSequential(profilesToRun, limitUploads = false, uploadLimit
     } finally {
         for (const profile of pending) queuedProfileIds.delete(profile.id);
     }
+}
+
+// Chạy theo vòng: mỗi vòng mỗi profile đăng tối đa `count` video, hết vòng thì
+// quay lại từ đầu với những profile còn video, tới khi không còn video nào.
+// Mỗi vòng đọc lại profile từ DB (cấu hình có thể vừa được sửa).
+// maxRounds = 0 nghĩa là lặp tới khi hết video.
+async function runLoopRounds(profileIds, mode, count, maxRounds = 0) {
+    const countVideos = (rows) => rows.reduce((sum, p) => sum + listProfileVideos(p).videos.length, 0);
+    let round = 0;
+    const gen = stopGeneration;
+    while ((maxRounds <= 0 || round < maxRounds) && gen === stopGeneration) {
+        const rows = profileIds
+            .map((id) => db.prepare('SELECT * FROM profiles WHERE id = ?').get(id))
+            .filter(Boolean);
+        const { runnable } = partitionRunnable(rows);
+        if (runnable.length === 0) break;
+
+        round++;
+        const before = countVideos(runnable);
+        console.log(`[loop] Round ${round}: ${runnable.length} profile(s), ${before} video(s) left`);
+
+        if (mode === 'sequential') {
+            await runAllSequential(runnable, true, count);
+        } else {
+            await Promise.all(runnable.map((profile) => new Promise((resolve) => {
+                if (runningProfiles.has(profile.id) || queuedProfileIds.has(profile.id)) return resolve();
+                queuedProfileIds.add(profile.id);
+                uploadQueue.push({ profile, limitUploads: true, uploadLimitCount: count, onDone: resolve });
+                setProfileStatus(profile.id, 'queued');
+                pumpUploadQueue();
+            })));
+        }
+
+        if (gen !== stopGeneration) {
+            console.log('[loop] Stopped by user');
+            break;
+        }
+
+        // Một vòng không bớt được video nào (lỗi đăng nhập, mất mạng...) thì lặp
+        // tiếp chỉ là đập đầu vào cùng một lỗi mãi mãi.
+        const fresh = profileIds
+            .map((id) => db.prepare('SELECT * FROM profiles WHERE id = ?').get(id))
+            .filter(Boolean);
+        const after = countVideos(fresh.filter((p) => runnable.some((r) => r.id === p.id)));
+        if (after >= before) {
+            console.warn(`[loop] Round ${round} uploaded nothing, stopping the loop.`);
+            break;
+        }
+    }
+    console.log(`[loop] Finished after ${round} round(s)`);
 }
 
 // Tách lựa chọn thành phần chạy được và phần bị bỏ, kèm lý do, để giao diện nói
@@ -5108,7 +5189,12 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
         let consecutiveVideoFailures = 0;
         let abandonedVideos = 0;
 
+        const startedGeneration = stopGeneration;
         for (let i = 0; i < videos.length; i++) {
+            if (startedGeneration !== stopGeneration) {
+                log('Stop requested. Not starting another video.');
+                break;
+            }
             if (uploadedCount >= maxUploads) {
                 log(`Reached target upload count: ${uploadedCount}. Stopping.`);
                 break;
