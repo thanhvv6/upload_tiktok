@@ -1449,6 +1449,15 @@ const App = () => {
   };
 
   const updateProfileChannelIds = async (id, channelIds) => {
+  const updateProfileUseProxy = async (id, useProxy) => {
+    try {
+      await axios.patch(`/api/profiles/${id}`, { use_proxy: useProxy ? 1 : 0 });
+      fetchData();
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
     try {
       await axios.patch(`/api/profiles/${id}`, { channel_ids: channelIds });
       fetchData();
@@ -3018,7 +3027,14 @@ const App = () => {
 
                           {/* Proxy Server */}
                           <div className="input-group">
-                            <label style={{ fontSize: '0.8rem', marginBottom: '6px', display: 'block', fontWeight: '600', color: 'var(--text-muted)' }}>Proxy Server</label>
+                            <label style={{ fontSize: '0.8rem', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: '600', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={p.use_proxy !== 0}
+                                onChange={(e) => updateProfileUseProxy(p.id, e.target.checked)}
+                              />
+                              Dùng Proxy Server
+                            </label>
                             <input
                               className="input"
                               style={{ padding: '8px 12px', fontSize: '0.85rem', width: '100%', boxSizing: 'border-box' }}
@@ -3026,6 +3042,7 @@ const App = () => {
                               value={p.proxy || ''}
                               onChange={(e) => updateProfileProxy(p.id, e.target.value)}
                             />
+                              disabled={p.use_proxy === 0}
                           </div>
 
                           {/* Channel IDs */}

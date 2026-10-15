@@ -175,6 +175,17 @@ try {
     console.error('Migration error (proxy column):', err);
 }
 
+// Migration: use_proxy — tắt/bật proxy mà không phải xoá giá trị cột proxy (mặc định bật)
+try {
+    const tableInfo = db.prepare("PRAGMA table_info(profiles)").all();
+    if (!tableInfo.some(col => col.name === 'use_proxy')) {
+        db.exec("ALTER TABLE profiles ADD COLUMN use_proxy INTEGER DEFAULT 1;");
+        console.log('Added use_proxy column to profiles table');
+    }
+} catch (err) {
+    console.error('Migration error (use_proxy column):', err);
+}
+
 // Migration: Add is_scheduled column if not exists
 try {
     const tableInfo = db.prepare("PRAGMA table_info(profiles)").all();
@@ -1482,7 +1493,7 @@ app.post('/api/system/clear-debug', (req, res) => {
 });
 
 app.patch('/api/profiles/:id', (req, res) => {
-    const { name, video_folder, proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, use_favorite_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video, avatar_image } = req.body;
+    const { name, video_folder, proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, use_favorite_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video, avatar_image, use_proxy } = req.body;
     const profileId = req.params.id;
 
     // Check if profile exists
@@ -1552,6 +1563,9 @@ app.patch('/api/profiles/:id', (req, res) => {
     }
     if (proxy !== undefined) {
         db.prepare('UPDATE profiles SET proxy = ? WHERE id = ?').run(proxy, profileId);
+    }
+    if (use_proxy !== undefined) {
+        db.prepare('UPDATE profiles SET use_proxy = ? WHERE id = ?').run(use_proxy ? 1 : 0, profileId);
     }
     if (is_scheduled !== undefined) {
         const val = is_scheduled ? 1 : 0;
@@ -3094,7 +3108,7 @@ app.post('/api/open-profile', async (req, res) => {
             ]
         };
 
-        if (profile.proxy) {
+        if (profile.proxy && profile.use_proxy !== 0) {
             const proxyConfig = parseProxy(profile.proxy);
             if (proxyConfig) {
                 browserOptions.proxy = proxyConfig;
@@ -3137,7 +3151,7 @@ async function changeAvatar(profile, avatarImage) {
         headless: false,
         args: ['--disable-blink-features=AutomationControlled']
     };
-    if (profile.proxy) {
+    if (profile.proxy && profile.use_proxy !== 0) {
         const proxyConfig = parseProxy(profile.proxy);
         if (proxyConfig) browserOptions.proxy = proxyConfig;
     }
@@ -3377,7 +3391,7 @@ async function openSoundsSearchPanel(profile, log) {
         headless: false,
         args: ['--disable-blink-features=AutomationControlled']
     };
-    if (profile.proxy) {
+    if (profile.proxy && profile.use_proxy !== 0) {
         const proxyConfig = parseProxy(profile.proxy);
         if (proxyConfig) browserOptions.proxy = proxyConfig;
     }
@@ -5115,7 +5129,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
         ]
     };
 
-    if (profile.proxy) {
+    if (profile.proxy && profile.use_proxy !== 0) {
         const proxyConfig = parseProxy(profile.proxy);
         if (proxyConfig) {
             browserOptions.proxy = proxyConfig;
@@ -6318,7 +6332,7 @@ async function runEngageSession(profile) {
         args: ['--disable-blink-features=AutomationControlled']
     };
 
-    if (profile.proxy) {
+    if (profile.proxy && profile.use_proxy !== 0) {
         const proxyConfig = parseProxy(profile.proxy);
         if (proxyConfig) {
             browserOptions.proxy = proxyConfig;
@@ -7086,7 +7100,7 @@ async function runTikTokLogin(profile) {
         headless: false,
         args: ['--disable-blink-features=AutomationControlled']
     };
-    if (profile.proxy) {
+    if (profile.proxy && profile.use_proxy !== 0) {
         const proxyConfig = parseProxy(profile.proxy);
         if (proxyConfig) browserOptions.proxy = proxyConfig;
     }
