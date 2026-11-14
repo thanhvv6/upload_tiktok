@@ -31,6 +31,7 @@ import {
   ChevronRight,
   Heart,
   StopCircle,
+  Square,
   Upload,
   LogIn,
   Image,
@@ -1448,7 +1449,6 @@ const App = () => {
     }
   };
 
-  const updateProfileChannelIds = async (id, channelIds) => {
   const updateProfileUseProxy = async (id, useProxy) => {
     try {
       await axios.patch(`/api/profiles/${id}`, { use_proxy: useProxy ? 1 : 0 });
@@ -1458,6 +1458,7 @@ const App = () => {
     }
   };
 
+  const updateProfileChannelIds = async (id, channelIds) => {
     try {
       await axios.patch(`/api/profiles/${id}`, { channel_ids: channelIds });
       fetchData();
@@ -2226,11 +2227,12 @@ const App = () => {
                 </button>
                 <button
                   className="btn icon-btn tooltip-left"
+                  style={{ background: 'rgba(239, 68, 68, 0.14)', border: '1px solid rgba(239, 68, 68, 0.45)', color: '#f87171' }}
                   onClick={stopAutomation}
                   data-tooltip="Dừng — bỏ hàng đợi, ngắt vòng lặp; profile đang chạy dừng sau video hiện tại"
                   aria-label="Dừng"
                 >
-                  <StopCircle size={18} />
+                  <Square fill="currentColor" size={14} />
                 </button>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '8px', height: '38px', padding: '0 10px 0 12px', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)', userSelect: 'none', whiteSpace: 'nowrap', cursor: 'pointer' }}>
                   <input
@@ -3040,9 +3042,9 @@ const App = () => {
                               style={{ padding: '8px 12px', fontSize: '0.85rem', width: '100%', boxSizing: 'border-box' }}
                               placeholder="http://user:pass@host:port"
                               value={p.proxy || ''}
+                              disabled={p.use_proxy === 0}
                               onChange={(e) => updateProfileProxy(p.id, e.target.value)}
                             />
-                              disabled={p.use_proxy === 0}
                           </div>
 
                           {/* Channel IDs */}

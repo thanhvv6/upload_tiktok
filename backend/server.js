@@ -4027,7 +4027,110 @@ const describeScheduleInput = (input) => {
     return `#${input.index} kind=${inferScheduleFieldKind(input)} hint="${hint.slice(0, 80)}"`;
 };
 
+// Giao diện lịch mới của TikTok Studio không còn ô <input> nào: ngày và giờ là
+// hai div[role=combobox] (aria-label "Select date" / "Select time"), bấm vào mới
+// mở bảng chọn. Các tài khoản chưa được cập nhật vẫn dùng hai ô input cũ, nên
+// hai kiểu giao diện phải cùng tồn tại.
+const NEW_PICKER_SELECTOR = {
+    date: '[role="combobox"][aria-label="Select date"]',
+    time: '[role="combobox"][aria-label="Select time"]'
+};
+
+async function hasNewSchedulePicker(page) {
+    return (await page.locator(NEW_PICKER_SELECTOR.date).count().catch(() => 0)) > 0
+        && (await page.locator(NEW_PICKER_SELECTOR.time).count().catch(() => 0)) > 0;
+}
+
+async function readNewPickerValue(page, kind) {
+    return (await page.locator(`${NEW_PICKER_SELECTOR[kind]} .Picker__value`).first().innerText().catch(() => '')).trim();
+}
+
+// value: date = YYYY-MM-DD, time = HH:mm (24h) — đúng định dạng formatScheduleValue
+// trả về khi không có gợi ý nào từ ô input.
+async function fillNewSchedulePicker(page, label, value, log) {
+    const kind = label === 'Date' ? 'date' : 'time';
+    const trigger = page.locator(NEW_PICKER_SELECTOR[kind]).first();
+    await trigger.scrollIntoViewIfNeeded();
+    await trigger.click();
+    const panel = page.locator('[role="dialog"]:has(.DatePicker__panel), [role="dialog"]:has(.TimePicker__panel)').last();
+    await panel.waitFor({ state: 'visible', timeout: 5000 });
+
+    if (kind === 'time') {
+        const [hh, mm] = value.split(':');
+        await panel.locator(`[role="option"][aria-label="Hours ${hh}"]`).first().click({ force: true });
+        const minute = panel.locator(`[role="option"][aria-label="Minutes ${mm}"]`).first();
+        if (!(await minute.count())) throw new Error(`Time picker has no minute option "${mm}"`);
+        await minute.click({ force: true });
+    } else {
+        const [year, month, day] = value.split('-').map(Number);
+        const monthNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+        let reached = false;
+        for (let step = 0; step < 14; step++) {
+            const shownMonth = (await panel.locator('.DatePicker__titleMonth').innerText()).trim();
+            const shownYear = Number((await panel.locator('.DatePicker__titleYear').innerText()).trim());
+            const diff = (year - shownYear) * 12 + (month - 1 - monthNames.indexOf(shownMonth));
+            if (diff === 0) { reached = true; break; }
+            await panel.locator(`button[aria-label="${diff > 0 ? 'Next' : 'Previous'} month"]`).click();
+            await page.waitForTimeout(300);
+        }
+        if (!reached) throw new Error(`Calendar could not reach ${value}`);
+        const dayBtn = panel.locator('button.DatePicker__day[data-outside="false"]:not([disabled])')
+            .filter({ hasText: new RegExp(`^${day}$`) }).first();
+        if (!(await dayBtn.count())) throw new Error(`Day ${day} is not selectable in the calendar`);
+        await dayBtn.click({ force: true });
+    }
+
+    await page.keyboard.press('Escape').catch(() => null);
+    await page.waitForTimeout(800);
+
+    // Đọc lại giá trị đang hiển thị: bấm trượt thì picker giữ nguyên giá trị cũ
+    // mà không báo lỗi gì.
+    const shown = await readNewPickerValue(page, kind);
+    log(`${label} picker shows: ${shown || '<empty>'}`);
+    if (kind === 'time') {
+        if (shown.replace(/\s+/g, '') !== value) throw new Error(`Time picker shows "${shown}" instead of "${value}"`);
+    } else {
+        const [year, month, day] = value.split('-').map(Number);
+        const parsed = new Date(shown);
+        if (Number.isNaN(parsed.getTime()) || parsed.getFullYear() !== year || parsed.getMonth() + 1 !== month || parsed.getDate() !== day) {
+            throw new Error(`Date picker shows "${shown}" instead of "${value}"`);
+        }
+    }
+}
+
+// Mốc TikTok tự điền sẵn khi vừa chọn Schedule, đưa về cùng dạng hai chuỗi
+// mà parseScheduleValue đọc được, bất kể giao diện cũ hay mới.
+async function readDefaultSchedule(page, scheduleInputs) {
+    if (scheduleInputs.newPicker) {
+        const dateText = await readNewPickerValue(page, 'date');
+        const timeText = await readNewPickerValue(page, 'time');
+        const d = new Date(dateText);
+        if (Number.isNaN(d.getTime())) return { dateText, timeText };
+        const pad2 = (n) => String(n).padStart(2, '0');
+        return { dateText: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`, timeText };
+    }
+    return {
+        dateText: await page.locator('input.TUXTextInputCore-input:visible').nth(scheduleInputs.date.index).inputValue(),
+        timeText: await page.locator('input.TUXTextInputCore-input:visible').nth(scheduleInputs.time.index).inputValue()
+    };
+}
+
 async function resolveScheduleInputs(page, log) {
+    await page.waitForFunction(() => {
+        const dateTrigger = document.querySelector('[role="combobox"][aria-label="Select date"]');
+        if (dateTrigger) return true;
+        return Array.from(document.querySelectorAll('input.TUXTextInputCore-input')).filter((input) => {
+            const style = window.getComputedStyle(input);
+            const rect = input.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+        }).length >= 2;
+    }, { timeout: 10000 }).catch(() => null);
+
+    if (await hasNewSchedulePicker(page)) {
+        log('Schedule UI: new combobox pickers (Select date / Select time).');
+        return { date: { newPicker: true }, time: { newPicker: true }, newPicker: true };
+    }
+
     await page.waitForFunction(() => {
         const visibleInputs = Array.from(document.querySelectorAll('input.TUXTextInputCore-input')).filter((input) => {
             const style = window.getComputedStyle(input);
@@ -4088,6 +4191,12 @@ async function resolveScheduleInputs(page, log) {
 async function fillScheduleInput(page, inputMeta, value, label, log) {
     if (!inputMeta) {
         throw new Error(`${label} input not found`);
+    }
+
+    if (inputMeta.newPicker) {
+        log(`Setting ${label} using new picker => ${value}`);
+        await fillNewSchedulePicker(page, label, value, log);
+        return;
     }
 
     const input = page.locator('input.TUXTextInputCore-input:visible').nth(inputMeta.index);
@@ -4158,6 +4267,29 @@ async function fillScheduleInput(page, inputMeta, value, label, log) {
 
                 log(`Extracted target day: ${targetDay}`);
 
+                // Lịch cũ chỉ hiện một tháng: mốc qua nửa đêm cuối tháng (23:55
+                // 31/10 -> 00:10 01/11) nằm ở THÁNG SAU, nên phải lật sang đó
+                // trước, không thì "ngày 1" không tồn tại trong tháng đang hiện
+                // và ô ngày giữ nguyên giá trị cũ.
+                const [tYear, tMonth] = value.includes('/') && parts[0] <= 12 ? [parts[2], parts[0]]
+                    : value.includes('/') ? [parts[2], parts[1]] : [parts[0], parts[1]];
+                const shownDate = new Date(await input.inputValue().catch(() => ''));
+                const monthsAhead = Number.isNaN(shownDate.getTime()) ? 0
+                    : (tYear - shownDate.getFullYear()) * 12 + (tMonth - 1 - shownDate.getMonth());
+                if (monthsAhead > 0) {
+                    const arrows = picker.locator('.arrow, [class*="arrow"], [class*="next"]');
+                    const nextArrow = arrows.last();
+                    for (let m = 0; m < monthsAhead; m++) {
+                        if (!(await nextArrow.count())) {
+                            const html = await picker.evaluate(el => el.outerHTML.slice(0, 1500)).catch(() => '');
+                            log(`Calendar has no next-month arrow. HTML: ${html}`);
+                            break;
+                        }
+                        await nextArrow.click({ force: true });
+                        await page.waitForTimeout(400);
+                    }
+                }
+
                 // Click the day span. Filter for 'valid' to stay in current month.
                 // We use :text-is to match exact text and avoid "2" matching "22"
                 const dayEl = picker.locator(`span.day.valid`).filter({ hasText: new RegExp(`^${targetDay}$`) }).first();
@@ -4189,6 +4321,15 @@ async function fillScheduleInput(page, inputMeta, value, label, log) {
 
     const actualValue = await input.inputValue().catch(() => '');
     log(`${label} input value after fill: ${actualValue || '<empty>'}`);
+
+    // Ô ngày giữ nguyên giá trị cũ thì giờ mới điền sẽ rơi vào ngày hôm nay (đã
+    // qua) mà không báo lỗi gì. Dừng to ở đây thay vì đăng sai lịch.
+    if (label === 'Date') {
+        const same = (a, b) => new Date(a).toDateString() === new Date(b).toDateString();
+        if (!actualValue || !same(actualValue, value)) {
+            throw new Error(`Date input shows "${actualValue}" instead of "${value}"`);
+        }
+    }
 }
 
 async function runSingleProfile(profile, limitUploads = false, uploadLimitCount = 0, forceUploadAll = false, specificFile = null) {
@@ -5787,8 +5928,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
 
                         if (i === 1) {
                             // Video 2: Capture TikTok's default time
-                            const defaultDate = await page.locator('input.TUXTextInputCore-input:visible').nth(scheduleInputs.date.index).inputValue();
-                            const defaultTime = await page.locator('input.TUXTextInputCore-input:visible').nth(scheduleInputs.time.index).inputValue();
+                            const { dateText: defaultDate, timeText: defaultTime } = await readDefaultSchedule(page, scheduleInputs);
                             log(`TikTok default schedule: ${defaultDate} ${defaultTime}`);
 
                             lastScheduledTime = parseScheduleValue(defaultDate, defaultTime);
