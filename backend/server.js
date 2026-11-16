@@ -7167,7 +7167,15 @@ async function retrieveVerificationCode(browser, profile, log, triedCodes = new 
                     await emailPage.waitForTimeout(5000);
 
                     const code = await emailPage.evaluate(() => {
-                        const body = (document.body.innerText || '').replace(/\s+/g, ' ');
+                        // Read ONLY the opened message. document.body also holds the inbox list
+                        // previews, so a body-wide regex returns the same list-preview number
+                        // for every email (the "763040 for email #1 and #2" failure).
+                        const pane = document.querySelector(
+                            '[aria-label="Message body"], [id^="UniqueMessageBody"], div[role="document"], [data-app-section="ConversationContainer"]'
+                        );
+                        const source = pane ? (pane.innerText || '') : (document.body.innerText || '');
+                        const body = source.replace(/\s+/g, ' ');
+                        window.__codeSource = pane ? 'pane' : 'body';
                         const patterns = [
                             /\b(\d{6})\b/,
                             /\b(\d{5})\b/,
@@ -7191,7 +7199,8 @@ async function retrieveVerificationCode(browser, profile, log, triedCodes = new 
 
                     if (code && !triedCodes.has(code)) {
                         triedCodes.add(code);
-                        log(`Verification code extracted from email #${i + 1}: ${code}`);
+                        const src = await emailPage.evaluate(() => window.__codeSource).catch(() => '?');
+                        log(`Verification code extracted from email #${i + 1} (from ${src}): ${code}`);
                         return code;
                     } else if (code) {
                         log(`Email #${i + 1} code ${code} already tried, checking next email...`);
@@ -7712,6 +7721,8 @@ async function runTikTokLogin(profile) {
                     await codeInput.type(code, { delay: 100 }).catch(() => {});
                 } catch (e) {}
 
+                // The page may navigate while we type (typing the last digit can auto-submit),
+                // which destroys this handle's context. That must not abort the whole login.
                 await codeInput.evaluate((el, val) => {
                     if (el.value !== val) {
                         const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
@@ -7721,18 +7732,41 @@ async function runTikTokLogin(profile) {
                         el.dispatchEvent(new Event('input', { bubbles: true }));
                         el.dispatchEvent(new Event('change', { bubbles: true }));
                     }
-                }, code);
+                }, code).catch(e => log(`Code input fallback skipped (page changed): ${e.message.split('\n')[0]}`));
 
                 log(`Verification code ${code} entered.`);
                 await tiktokPage.waitForTimeout(1000);
 
                 // Press Enter & Click submit button
                 await tiktokPage.keyboard.press('Enter').catch(() => {});
-                const verifyBtn = await tiktokPage.$('button:has-text("Verify"), button:has-text("Submit"), button:has-text("Confirm"), button:has-text("Next"), button[type="submit"]');
-                if (verifyBtn && await verifyBtn.isVisible().catch(() => false)) {
-                    await verifyBtn.click({ force: true }).catch(() => {});
-                    log('Clicked verify/submit button');
+                // Look the buttons up in priority order. A single combined selector returns the first
+                // match in DOM order, which can be "Log in" / "Resend code" instead of "Next".
+                const submitSelectors = [
+                    // TikTok's tux-button nests its label in <div data-testid="tux-web-text">, and
+                    // :text-is matches the innermost element -- so match the button that HAS it.
+                    'button:has([data-testid="tux-web-text"]:text-is("Next"))',
+                    'button:has([data-testid="tux-web-text"]:text-is("Verify"))',
+                    'button:has([data-testid="tux-web-text"]:text-is("Submit"))',
+                    'button:has([data-testid="tux-web-text"]:text-is("Confirm"))',
+                    'button:has([data-testid="tux-web-text"]:text-is("Continue"))',
+                    'button:has-text("Next")', 'button:has-text("Verify")', 'button:has-text("Confirm")',
+                    'button[type="submit"]:not(:has-text("Resend")):not(:has-text("Log in"))'
+                ];
+                let verifyClicked = false;
+                for (const sel of submitSelectors) {
+                    const btns = await tiktokPage.$$(sel).catch(() => []);
+                    for (const b of btns) {
+                        if (await b.isVisible().catch(() => false) && !await b.isDisabled().catch(() => true)) {
+                            const label = (await b.innerText().catch(() => '')).trim();
+                            await b.click({ force: true }).catch(() => {});
+                            log(`Clicked verify/submit button "${label}" via ${sel}`);
+                            verifyClicked = true;
+                            break;
+                        }
+                    }
+                    if (verifyClicked) break;
                 }
+                if (!verifyClicked) log('No enabled submit button found after entering code (relying on Enter)');
 
                 // Poll for login success or explicit error for up to 15 seconds
                 log('Waiting for TikTok login verification response...');
@@ -7837,10 +7871,21 @@ async function runTikTokLogin(profile) {
                 log(`Failed to save cookies: ${e.message}`);
             }
             log('Login successful! Keeping browser open for 10 seconds before closing...');
-            await tiktokPage.waitForTimeout(10000).catch(() => new Promise(r => setTimeout(r, 10000)));
+            // Plain timer: page.waitForTimeout can hang forever if the window was closed.
+            await new Promise(r => setTimeout(r, 10000));
         }
         loggingInProfiles.delete(profileId);
-        await browser.close().catch(() => null);
+        const closed = await Promise.race([
+            browser.close().then(() => true).catch(() => true),
+            new Promise(r => setTimeout(() => r(false), 15000))
+        ]);
+        if (!closed) {
+            // close() hung -- kill only the Chromium that owns THIS profile's user-data-dir.
+            log('browser.close() timed out, killing Chromium for this profile');
+            try {
+                execFileSync('pkill', ['-f', `--user-data-dir=${userDataDir}`], { stdio: 'ignore' });
+            } catch (e) { /* pkill exits 1 when nothing matched */ }
+        }
         db.prepare("UPDATE profiles SET status = 'idle' WHERE id = ?").run(profileId);
         log('Login session ended, browser closed.');
     }
