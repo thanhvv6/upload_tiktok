@@ -9,6 +9,7 @@
 // Chromium trần là đổi danh tính của nó giữa chừng.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { chromium as playwrightChromium } from 'playwright';
 
@@ -25,8 +26,37 @@ import {
 } from './gpm-config.js';
 import { resolveProxyGeo } from './proxy-geo.js';
 
-/** Xoá file khoá Singleton* do Chromium bỏ lại sau khi bị tắt ngang. */
-export function cleanSingletonLock(userDataDir) {
+const defaultIsPidAlive = (pid) => {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (err) {
+        return err.code === 'EPERM';
+    }
+};
+
+// SingletonLock trên macOS/Linux là symlink trỏ tới "<hostname>-<pid>" của
+// Chromium đang giữ profile. null khi không có khoá hoặc khoá của máy khác.
+function lockHolderPid(userDataDir) {
+    try {
+        const match = /^(.*)-(\d+)$/.exec(fs.readlinkSync(path.join(userDataDir, 'SingletonLock')));
+        return match && match[1] === os.hostname() ? Number(match[2]) : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Xoá file khoá Singleton* do Chromium bỏ lại sau khi bị tắt ngang. Khoá còn
+ * sống (tiến trình giữ nó vẫn chạy) thì KHÔNG xoá mà báo lỗi: xoá nó là mở
+ * profile lần thứ hai chồng lên phiên đang chạy, hai Chromium cùng ghi một
+ * kho cookie.
+ */
+export function cleanSingletonLock(userDataDir, { isPidAlive = defaultIsPidAlive } = {}) {
+    const holder = lockHolderPid(userDataDir);
+    if (holder && isPidAlive(holder)) {
+        throw new Error(`Profile đang mở ở một Chromium khác (pid ${holder}). Đóng cửa sổ đó hoặc chờ lượt đang chạy xong rồi thử lại.`);
+    }
     for (const file of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
         const filePath = path.join(userDataDir, file);
         try {
@@ -62,6 +92,9 @@ export async function prepareGpmProfile(userDataDir, profile, options, deps = {}
     const core = pickCore();
     if (!core) {
         throw new Error('Profile bật "Dùng GPM" nhưng không tìm thấy core GPM Login trên máy. Cài GPM Login (và mở một profile GPM để nó tải core) hoặc bỏ tích "Dùng GPM".');
+    }
+    if (!core.version) {
+        throw new Error(`Không đọc được version của core GPM ${core.name} (có thể GPM đang tải dở). Chờ GPM tải xong rồi chạy lại.`);
     }
 
     const template = loadTemplate();
@@ -103,10 +136,24 @@ export async function prepareGpmProfile(userDataDir, profile, options, deps = {}
     return { core, created, config };
 }
 
+// Các profile đang trong lúc mở. Khoá Singleton chỉ có sau khi Chromium chạy
+// lên, nên hai lượt mở cùng lúc phải được chặn ở đây: không thì cả hai cùng
+// thấy chưa có gpm_fg.dat và mỗi bên sinh một danh tính khác nhau.
+const launching = new Set();
+
 /** launchPersistentContext cho profile, đi qua core GPM khi profile bật use_gpm. */
 export async function launchProfileBrowser(userDataDir, profile, options, deps = {}) {
     const { chromium = playwrightChromium } = deps;
-    if (fs.existsSync(userDataDir)) cleanSingletonLock(userDataDir);
-    if (wantsGpm(profile)) await prepareGpmProfile(userDataDir, profile, options, deps);
-    return chromium.launchPersistentContext(userDataDir, options);
+    const key = path.resolve(userDataDir);
+    if (launching.has(key)) {
+        throw new Error(`Profile ${profile?.name ?? key} đang mở dở ở một lượt khác. Chờ lượt đó xong rồi thử lại.`);
+    }
+    launching.add(key);
+    try {
+        if (fs.existsSync(userDataDir)) cleanSingletonLock(userDataDir, deps);
+        if (wantsGpm(profile)) await prepareGpmProfile(userDataDir, profile, options, deps);
+        return await chromium.launchPersistentContext(userDataDir, options);
+    } finally {
+        launching.delete(key);
+    }
 }

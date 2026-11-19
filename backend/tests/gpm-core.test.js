@@ -90,6 +90,13 @@ test('pickGpmCore returns the newest core', () => {
     assert.equal(pickGpmCore({ platform: 'darwin', env: { GPM_BROWSER_DIR: custom } }).number, 157);
 });
 
+test('pickGpmCore skips a newer core whose version cannot be read (half-installed)', () => {
+    const custom = tmp();
+    makeDarwinCore(custom, 157, '157.0.8103.39');
+    makeDarwinCore(custom, 158, null);
+    assert.equal(pickGpmCore({ platform: 'darwin', env: { GPM_BROWSER_DIR: custom } }).number, 157);
+});
+
 test('isGpmKernel recognises GPM core executables only', () => {
     assert.equal(isGpmKernel('/Users/x/Library/Application Support/GPMLoginGlobal/Browsers/ChromiumCore_v157/chrome.app/Contents/MacOS/Google Chrome'), true);
     assert.equal(isGpmKernel('C:\\Users\\x\\AppData\\Local\\Programs\\GPMLogin\\gpm_browser\\gpm_browser_chromium_core_142\\chrome.exe'), true);

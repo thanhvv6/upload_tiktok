@@ -86,9 +86,15 @@ export function findGpmCores(opts) {
     return cores.sort((a, b) => b.number - a.number);
 }
 
-/** Core mới nhất, hoặc null khi máy chưa cài GPM Login. */
+/**
+ * Core mới nhất đã cài xong (đọc được version), hoặc null khi máy chưa có
+ * core nào. Core mới hơn mà chưa có version là bản GPM đang tải dở: bỏ qua nó
+ * để không chạy trên một core cài chưa xong. Không có core nào hoàn chỉnh thì
+ * trả core mới nhất để chỗ gọi báo đúng lỗi thiếu version.
+ */
 export function pickGpmCore(opts) {
-    return findGpmCores(opts)[0] ?? null;
+    const cores = findGpmCores(opts);
+    return cores.find((core) => core.version) ?? cores[0] ?? null;
 }
 
 /** Có bật được "Dùng GPM" không: chỉ khi máy đã có core. */

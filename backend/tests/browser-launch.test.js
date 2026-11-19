@@ -64,6 +64,45 @@ test('launchProfileBrowser removes stale Singleton locks before launching', asyn
     assert.deepEqual(fs.readdirSync(dir).filter((f) => f.startsWith('Singleton')), []);
 });
 
+test('a live SingletonLock (another Chromium has the profile open) refuses the launch and keeps the lock', async () => {
+    const dir = tmp();
+    const lock = path.join(dir, 'SingletonLock');
+    fs.symlinkSync(`${os.hostname()}-4242`, lock);
+    const d = deps({ isPidAlive: (pid) => pid === 4242 });
+    await assert.rejects(launchProfileBrowser(dir, { name: 'a' }, baseOptions(), d), /đang mở/);
+    assert.equal(d.chromium.calls.length, 0);
+    assert.equal(fs.readlinkSync(lock), `${os.hostname()}-4242`);
+});
+
+test('a SingletonLock whose process is gone is removed and the launch proceeds', async () => {
+    const dir = tmp();
+    fs.symlinkSync(`${os.hostname()}-4242`, path.join(dir, 'SingletonLock'));
+    const d = deps({ isPidAlive: () => false });
+    await launchProfileBrowser(dir, { name: 'a' }, baseOptions(), d);
+    assert.equal(d.chromium.calls.length, 1);
+    assert.equal(fs.existsSync(path.join(dir, 'SingletonLock')), false);
+});
+
+test('two concurrent launches of the same profile: the second is refused', async () => {
+    const dir = tmp();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const slow = { calls: [], launchPersistentContext: async (d, o) => { slow.calls.push(o); await gate; return { fake: true }; } };
+    const first = launchProfileBrowser(dir, { name: 'a', use_gpm: 1 }, baseOptions(), deps({ chromium: slow }));
+    await assert.rejects(launchProfileBrowser(dir, { name: 'a', use_gpm: 1 }, baseOptions(), deps({ chromium: slow })), /đang mở/);
+    release();
+    await first;
+    assert.equal(slow.calls.length, 1);
+    // Sau khi lượt đầu xong thì mở lại được.
+    await launchProfileBrowser(dir, { name: 'a', use_gpm: 1 }, baseOptions(), deps({ chromium: slow }));
+});
+
+test('GPM core without a readable version fails loudly and never launches', async () => {
+    const d = deps({ pickCore: () => ({ ...CORE, version: null }) });
+    await assert.rejects(launchProfileBrowser(tmp(), { name: 'a', use_gpm: 1 }, baseOptions(), d), /version/);
+    assert.equal(d.chromium.calls.length, 0);
+});
+
 test('cleanSingletonLock tolerates a missing directory', () => {
     assert.doesNotThrow(() => cleanSingletonLock(path.join(tmp(), 'absent')));
 });
