@@ -1,5 +1,5 @@
 // backend/stats-automation.mjs
-import { chromium } from 'playwright';
+import { launchProfileBrowser } from './browser-launch.js';
 import path from 'path';
 
 const CONTENT_URL = 'https://www.tiktok.com/tiktokstudio/content';
@@ -138,7 +138,9 @@ export async function runStatsForProfile(profile, jobId, ctx) {
       viewport: { width: 1440, height: 900 },
     };
 
-    browser = await chromium.launchPersistentContext(userDataDir, browserOptions);
+    // Cố ý không gắn proxy cho lượt quét stats. Profile GPM vẫn mở bằng đúng
+    // core và gpm_fg.dat của nó, để tài khoản không đổi danh tính giữa các lượt.
+    browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
 
     if (typeof applyProfileFingerprint === 'function') {
       await applyProfileFingerprint(browser, profile);

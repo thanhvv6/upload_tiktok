@@ -27,7 +27,7 @@ import {
     sortScheduleInputs
 } from './schedule-utils.js';
 import { parseCookieHeader, hasLiveTikTokSession } from './cookie-utils.js';
-import { cleanSingletonLock } from './browser-launch.js';
+import { launchProfileBrowser } from './browser-launch.js';
 import { canEnableGpm } from './gpm-core.js';
 import {
     initGroupSchema,
@@ -111,15 +111,8 @@ if (!fs.existsSync(EXTENSIONS_DIR)) fs.mkdirSync(EXTENSIONS_DIR);
 if (!fs.existsSync(DUMMY_VIDEOS_DIR)) fs.mkdirSync(DUMMY_VIDEOS_DIR);
 if (!fs.existsSync(AVATARS_DIR)) fs.mkdirSync(AVATARS_DIR, { recursive: true });
 
-// cleanSingletonLock nằm ở browser-launch.js, dùng chung với launchProfileBrowser.
-
-// Wrapper around chromium.launchPersistentContext that cleans stale locks first
-async function launchBrowser(userDataDir, options) {
-    if (fs.existsSync(userDataDir)) {
-        cleanSingletonLock(userDataDir);
-    }
-    return chromium.launchPersistentContext(userDataDir, options);
-}
+// Mọi chỗ mở trình duyệt cho profile đi qua launchProfileBrowser
+// (browser-launch.js): dọn khoá Singleton cũ, và chạy core GPM khi bật use_gpm.
 
 // Init SQLite DB
 const db = new Database(DB_PATH);
@@ -3124,7 +3117,7 @@ app.post('/api/open-profile', async (req, res) => {
             }
         }
 
-        const browser = await chromium.launchPersistentContext(userDataDir, browserOptions);
+        const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
         await injectProfileCookies(browser, profile);
         manualBrowsers.set(profileId, browser);
 
@@ -3164,7 +3157,7 @@ async function changeAvatar(profile, avatarImage) {
         if (proxyConfig) browserOptions.proxy = proxyConfig;
     }
 
-    const browser = await chromium.launchPersistentContext(userDataDir, browserOptions);
+    const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
     await injectProfileCookies(browser, profile);
     avatarChangingProfiles.add(profileId);
     db.prepare("UPDATE profiles SET status = ? WHERE id = ?").run('changing_avatar', profileId);
@@ -3404,7 +3397,7 @@ async function openSoundsSearchPanel(profile, log) {
         if (proxyConfig) browserOptions.proxy = proxyConfig;
     }
 
-    const browser = await chromium.launchPersistentContext(userDataDir, browserOptions);
+    const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
     await injectProfileCookies(browser, profile);
 
     try {
@@ -5286,7 +5279,9 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
         }
     }
 
-    const browser = await chromium.launchPersistentContext(userDataDir, browserOptions);
+    // Giờ đặt lịch tính theo đồng hồ máy, nên với profile GPM thì múi giờ của
+    // trình duyệt phải trùng múi giờ máy, không thì lịch lệch nhiều giờ.
+    const browser = await launchProfileBrowser(userDataDir, profile, browserOptions, { requireMachineTimezone: true });
     await injectProfileCookies(browser, profile);
 
     const log = (msg) => {
@@ -6488,7 +6483,7 @@ async function runEngageSession(profile) {
         }
     }
 
-    const browser = await chromium.launchPersistentContext(userDataDir, browserOptions);
+    const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
     await injectProfileCookies(browser, profile);
 
     const session = { browser, stop: false, stats: { videosWatched: 0, likes: 0, comments: 0, channelVisits: 0 } };
@@ -7262,7 +7257,7 @@ async function runTikTokLogin(profile) {
         if (proxyConfig) browserOptions.proxy = proxyConfig;
     }
 
-    const browser = await launchBrowser(userDataDir, browserOptions);
+    const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
     const session = {
         browser,
         stop: false,
