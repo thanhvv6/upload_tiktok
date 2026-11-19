@@ -27,6 +27,7 @@ import {
     sortScheduleInputs
 } from './schedule-utils.js';
 import { parseCookieHeader, hasLiveTikTokSession } from './cookie-utils.js';
+import { cleanSingletonLock } from './browser-launch.js';
 import {
     initGroupSchema,
     listGroups,
@@ -109,22 +110,7 @@ if (!fs.existsSync(EXTENSIONS_DIR)) fs.mkdirSync(EXTENSIONS_DIR);
 if (!fs.existsSync(DUMMY_VIDEOS_DIR)) fs.mkdirSync(DUMMY_VIDEOS_DIR);
 if (!fs.existsSync(AVATARS_DIR)) fs.mkdirSync(AVATARS_DIR, { recursive: true });
 
-// Clean stale Singleton lock files that prevent Chromium from launching
-// (left behind after crashes or force-kills)
-function cleanSingletonLock(userDataDir) {
-    const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
-    lockFiles.forEach(file => {
-        const filePath = path.join(userDataDir, file);
-        try {
-            if (fs.existsSync(filePath)) {
-                fs.unlinkSync(filePath);
-                console.log(`[Cleanup] Removed stale lock: ${filePath}`);
-            }
-        } catch (e) {
-            // ignore - file might not exist or be in use
-        }
-    });
-}
+// cleanSingletonLock nằm ở browser-launch.js, dùng chung với launchProfileBrowser.
 
 // Wrapper around chromium.launchPersistentContext that cleans stale locks first
 async function launchBrowser(userDataDir, options) {
