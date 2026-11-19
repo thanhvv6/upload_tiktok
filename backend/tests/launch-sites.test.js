@@ -16,6 +16,16 @@ test('server.js and stats-automation.mjs never call launchPersistentContext dire
     }
 });
 
+test('open-profile lands on TikTok Studio, never the home page', () => {
+    // Có tài khoản cứ vào trang chủ là bị TikTok đăng xuất và xoá phiên.
+    const src = read('server.js');
+    const start = src.indexOf("app.post('/api/open-profile'");
+    assert.ok(start >= 0, 'open-profile route not found');
+    const body = src.slice(start, src.indexOf('\n});', start));
+    const gotos = [...body.matchAll(/page\.goto\('([^']+)'/g)].map((m) => m[1]);
+    assert.deepEqual(gotos, ['https://www.tiktok.com/tiktokstudio']);
+});
+
 test('uploadVideo launches with the machine-timezone guard', () => {
     const src = read('server.js');
     const start = src.indexOf('async function uploadVideo(');

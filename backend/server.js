@@ -3145,8 +3145,10 @@ app.post('/api/open-profile', async (req, res) => {
             console.log(`[${profile.name}] Manual browser closed`);
         });
 
+        // Mở vào TikTok Studio chứ không vào trang chủ: có tài khoản cứ vào
+        // trang chủ là bị TikTok đăng xuất và xoá luôn phiên (user4025441652361).
         const page = await browser.newPage();
-        await page.goto('https://www.tiktok.com', { waitUntil: 'domcontentloaded' }).catch(() => null);
+        await page.goto('https://www.tiktok.com/tiktokstudio', { waitUntil: 'domcontentloaded' }).catch(() => null);
 
         res.json({ status: 'opened', profile: profile.name });
     } catch (error) {
