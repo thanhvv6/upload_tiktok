@@ -1458,6 +1458,17 @@ const App = () => {
     }
   };
 
+  const updateProfileUseGpm = async (id, useGpm) => {
+    try {
+      await axios.patch(`/api/profiles/${id}`, { use_gpm: useGpm ? 1 : 0 });
+      fetchData();
+    } catch (err) {
+      // Máy chưa có core GPM: server từ chối, báo rõ thay vì im lặng.
+      setMessage({ type: 'error', text: err.response?.data?.error || 'Không bật được Dùng GPM' });
+      setTimeout(() => setMessage(null), 6000);
+    }
+  };
+
   const updateProfileChannelIds = async (id, channelIds) => {
     try {
       await axios.patch(`/api/profiles/${id}`, { channel_ids: channelIds });
@@ -3045,6 +3056,21 @@ const App = () => {
                               disabled={p.use_proxy === 0}
                               onChange={(e) => updateProfileProxy(p.id, e.target.value)}
                             />
+                          </div>
+
+                          {/* GPM core */}
+                          <div className="input-group">
+                            <label style={{ fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: '600', color: 'var(--text-muted)', cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={p.use_gpm === 1}
+                                onChange={(e) => updateProfileUseGpm(p.id, e.target.checked)}
+                              />
+                              Dùng GPM
+                            </label>
+                            <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+                              Mở bằng core GPM Login với fingerprint riêng. Chỉ bật cho profile mới hoặc profile thử, không bật cho kênh đang chạy ổn.
+                            </div>
                           </div>
 
                           {/* Channel IDs */}

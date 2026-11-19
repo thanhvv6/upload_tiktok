@@ -91,6 +91,15 @@ export function pickGpmCore(opts) {
     return findGpmCores(opts)[0] ?? null;
 }
 
+/** Có bật được "Dùng GPM" không: chỉ khi máy đã có core. */
+export function canEnableGpm(pick = pickGpmCore) {
+    if (pick()) return { ok: true };
+    return {
+        ok: false,
+        error: 'Không tìm thấy core của GPM Login trên máy này. Cài GPM Login và mở thử một profile GPM để nó tải core, rồi bật lại.'
+    };
+}
+
 /** Đường dẫn này có phải file chạy của một core GPM không. */
 export function isGpmKernel(exe) {
     if (typeof exe !== 'string' || exe === '') return false;

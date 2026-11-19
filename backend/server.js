@@ -28,6 +28,7 @@ import {
 } from './schedule-utils.js';
 import { parseCookieHeader, hasLiveTikTokSession } from './cookie-utils.js';
 import { cleanSingletonLock } from './browser-launch.js';
+import { canEnableGpm } from './gpm-core.js';
 import {
     initGroupSchema,
     listGroups,
@@ -170,6 +171,17 @@ try {
     }
 } catch (err) {
     console.error('Migration error (use_proxy column):', err);
+}
+
+// Migration: use_gpm — mở profile bằng core GPM Login (mặc định tắt)
+try {
+    const tableInfo = db.prepare("PRAGMA table_info(profiles)").all();
+    if (!tableInfo.some(col => col.name === 'use_gpm')) {
+        db.exec("ALTER TABLE profiles ADD COLUMN use_gpm INTEGER DEFAULT 0;");
+        console.log('Added use_gpm column to profiles table');
+    }
+} catch (err) {
+    console.error('Migration error (use_gpm column):', err);
 }
 
 // Migration: Add is_scheduled column if not exists
@@ -1479,12 +1491,19 @@ app.post('/api/system/clear-debug', (req, res) => {
 });
 
 app.patch('/api/profiles/:id', (req, res) => {
-    const { name, video_folder, proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, use_favorite_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video, avatar_image, use_proxy } = req.body;
+    const { name, video_folder, proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, use_favorite_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video, avatar_image, use_proxy, use_gpm } = req.body;
     const profileId = req.params.id;
 
     // Check if profile exists
     const currentProfile = db.prepare('SELECT name, group_id FROM profiles WHERE id = ?').get(profileId);
     if (!currentProfile) return res.status(404).json({ error: 'Profile not found' });
+
+    // Bật "Dùng GPM" khi máy chưa có core thì từ chối ngay, trước khi ghi gì,
+    // thay vì để tới lúc chạy mới báo lỗi.
+    if (use_gpm) {
+        const gpmCheck = canEnableGpm();
+        if (!gpmCheck.ok) return res.status(400).json({ error: gpmCheck.error });
+    }
 
     if ('group_id' in req.body) {
         const normalizedGroupId = normalizeGroupId(req.body.group_id);
@@ -1552,6 +1571,9 @@ app.patch('/api/profiles/:id', (req, res) => {
     }
     if (use_proxy !== undefined) {
         db.prepare('UPDATE profiles SET use_proxy = ? WHERE id = ?').run(use_proxy ? 1 : 0, profileId);
+    }
+    if (use_gpm !== undefined) {
+        db.prepare('UPDATE profiles SET use_gpm = ? WHERE id = ?').run(use_gpm ? 1 : 0, profileId);
     }
     if (is_scheduled !== undefined) {
         const val = is_scheduled ? 1 : 0;
