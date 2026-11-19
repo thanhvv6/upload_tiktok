@@ -97,6 +97,37 @@ export function pickGpmCore(opts) {
     return cores.find((core) => core.version) ?? cores[0] ?? null;
 }
 
+/** Đúng core có tên này (vd ChromiumCore_v157), hoặc null nếu máy không còn nó. */
+export function findGpmCoreByName(name, opts) {
+    if (!name) return null;
+    return findGpmCores(opts).find((core) => core.name === name) ?? null;
+}
+
+/** Các core cài xong (đọc được version), mới nhất trước: danh sách cho ô chọn. */
+export function listUsableGpmCores(opts) {
+    return findGpmCores(opts).filter((core) => core.version);
+}
+
+/**
+ * Chuẩn hoá lựa chọn trình duyệt của một profile trước khi ghi DB.
+ * Playwright → { use_gpm: 0, gpm_core: null }. GPM → luôn khoá vào một core cụ
+ * thể (core đã chọn, hoặc core mới nhất nếu không nêu tên), để lần cập nhật
+ * core sau của GPM không lặng lẽ đổi fingerprint của kênh.
+ */
+export function resolveGpmSelection({ use_gpm, gpm_core }, { find = findGpmCoreByName, pick = pickGpmCore } = {}) {
+    if (!Number(use_gpm)) return { ok: true, use_gpm: 0, gpm_core: null };
+    if (gpm_core) {
+        const core = find(gpm_core);
+        if (!core || !core.version) {
+            return { ok: false, error: `Core GPM ${gpm_core} không có trên máy hoặc chưa tải xong.` };
+        }
+        return { ok: true, use_gpm: 1, gpm_core: core.name };
+    }
+    const newest = pick();
+    if (!newest || !newest.version) return canEnableGpm(() => null);
+    return { ok: true, use_gpm: 1, gpm_core: newest.name };
+}
+
 /** Có bật được "Dùng GPM" không: chỉ khi máy đã có core. */
 export function canEnableGpm(pick = pickGpmCore) {
     if (pick()) return { ok: true };

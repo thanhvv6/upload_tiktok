@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { gpmCoreRoot, findGpmCores, pickGpmCore, isGpmKernel } from '../gpm-core.js';
+import { gpmCoreRoot, findGpmCores, pickGpmCore, isGpmKernel, findGpmCoreByName, listUsableGpmCores, resolveGpmSelection } from '../gpm-core.js';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'gpm-core-'));
 const touch = (file) => {
@@ -95,6 +95,57 @@ test('pickGpmCore skips a newer core whose version cannot be read (half-installe
     makeDarwinCore(custom, 157, '157.0.8103.39');
     makeDarwinCore(custom, 158, null);
     assert.equal(pickGpmCore({ platform: 'darwin', env: { GPM_BROWSER_DIR: custom } }).number, 157);
+});
+
+test('findGpmCoreByName returns that exact core, or null when it is not installed', () => {
+    const custom = tmp();
+    makeDarwinCore(custom, 140, '140.0.0.1');
+    makeDarwinCore(custom, 157, '157.0.8103.39');
+    const opts = { platform: 'darwin', env: { GPM_BROWSER_DIR: custom } };
+    assert.equal(findGpmCoreByName('ChromiumCore_v140', opts).version, '140.0.0.1');
+    assert.equal(findGpmCoreByName('ChromiumCore_v999', opts), null);
+    assert.equal(findGpmCoreByName('', opts), null);
+});
+
+test('listUsableGpmCores lists only fully installed cores, newest first', () => {
+    const custom = tmp();
+    makeDarwinCore(custom, 140, '140.0.0.1');
+    makeDarwinCore(custom, 157, '157.0.8103.39');
+    makeDarwinCore(custom, 158, null);
+    const names = listUsableGpmCores({ platform: 'darwin', env: { GPM_BROWSER_DIR: custom } }).map((c) => c.name);
+    assert.deepEqual(names, ['ChromiumCore_v157', 'ChromiumCore_v140']);
+});
+
+const CORE_157 = { name: 'ChromiumCore_v157', number: 157, version: '157.0.8103.39', exe: '/x' };
+const finders = (cores) => ({
+    find: (name) => cores.find((c) => c.name === name) ?? null,
+    pick: () => cores.find((c) => c.version) ?? null
+});
+
+test('resolveGpmSelection: Playwright clears the core', () => {
+    assert.deepEqual(resolveGpmSelection({ use_gpm: 0, gpm_core: 'ChromiumCore_v157' }, finders([CORE_157])), { ok: true, use_gpm: 0, gpm_core: null });
+});
+
+test('resolveGpmSelection: a chosen installed core is pinned', () => {
+    assert.deepEqual(resolveGpmSelection({ use_gpm: 1, gpm_core: 'ChromiumCore_v157' }, finders([CORE_157])), { ok: true, use_gpm: 1, gpm_core: 'ChromiumCore_v157' });
+});
+
+test('resolveGpmSelection: GPM without a named core pins the newest usable core', () => {
+    assert.deepEqual(resolveGpmSelection({ use_gpm: 1 }, finders([CORE_157])), { ok: true, use_gpm: 1, gpm_core: 'ChromiumCore_v157' });
+});
+
+test('resolveGpmSelection refuses a core that is missing or half-installed', () => {
+    const missing = resolveGpmSelection({ use_gpm: 1, gpm_core: 'ChromiumCore_v999' }, finders([CORE_157]));
+    assert.equal(missing.ok, false);
+    assert.match(missing.error, /ChromiumCore_v999/);
+    const half = resolveGpmSelection({ use_gpm: 1, gpm_core: 'ChromiumCore_v158' }, finders([{ ...CORE_157, name: 'ChromiumCore_v158', version: null }]));
+    assert.equal(half.ok, false);
+});
+
+test('resolveGpmSelection refuses GPM when no core is installed', () => {
+    const r = resolveGpmSelection({ use_gpm: 1 }, finders([]));
+    assert.equal(r.ok, false);
+    assert.match(r.error, /GPM Login/);
 });
 
 test('isGpmKernel recognises GPM core executables only', () => {

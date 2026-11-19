@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium as playwrightChromium } from 'playwright';
 
-import { pickGpmCore } from './gpm-core.js';
+import { pickGpmCore, findGpmCoreByName } from './gpm-core.js';
 import {
     loadTemplate as loadGpmTemplate,
     ensureGpmConfig,
@@ -83,13 +83,19 @@ const isProxyAligned = (cfg) => cfg.gpm.webRTC?.mode === 'fake' || cfg.gpm.geo_l
 export async function prepareGpmProfile(userDataDir, profile, options, deps = {}) {
     const {
         pickCore = pickGpmCore,
+        findCoreByName = findGpmCoreByName,
         loadTemplate = loadGpmTemplate,
         resolveGeo = resolveProxyGeo,
         requireMachineTimezone = false,
         log = (msg) => console.log(`[${profile?.name}] ${msg}`)
     } = deps;
 
-    const core = pickCore();
+    // Profile đã khoá vào một core thì chỉ chạy đúng core đó. Core ấy mất thì
+    // dừng, không tự chuyển core khác: đổi core là đổi fingerprint của kênh.
+    if (profile?.gpm_core && !findCoreByName(profile.gpm_core)) {
+        throw new Error(`Profile đã chọn core GPM ${profile.gpm_core} nhưng máy không còn core này. Chọn lại trình duyệt trong cài đặt profile (đổi core là đổi fingerprint của kênh).`);
+    }
+    const core = profile?.gpm_core ? findCoreByName(profile.gpm_core) : pickCore();
     if (!core) {
         throw new Error('Profile bật "Dùng GPM" nhưng không tìm thấy core GPM Login trên máy. Cài GPM Login (và mở một profile GPM để nó tải core) hoặc bỏ tích "Dùng GPM".');
     }

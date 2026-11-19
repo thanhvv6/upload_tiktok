@@ -660,6 +660,7 @@ ProfileListRow.displayName = 'ProfileListRow';
 
 const App = () => {
   const [profiles, setProfiles] = useState([]);
+  const [gpmCores, setGpmCores] = useState([]);
   const [config, setConfig] = useState({ videoFolder: '', maxConcurrency: 2, statsLimitDate: null, postDelayEnabled: 0, postDelayMinutes: 60 });
   const [newProfileName, setNewProfileName] = useState('');
   const [newProfileGroupId, setNewProfileGroupId] = useState('');
@@ -746,6 +747,7 @@ const App = () => {
   useEffect(() => {
     fetchData();
     fetchConfig();
+    fetchGpmCores();
     const interval = setInterval(fetchData, 5000);
     return () => clearInterval(interval);
   }, []);
@@ -773,6 +775,16 @@ const App = () => {
   // than one poll interval, so the pick was always reverted before Save. Server
   // side config only changes when this app writes it, so mount + after-save is
   // enough.
+  // Core GPM đã cài trên máy, cho ô chọn trình duyệt của profile.
+  const fetchGpmCores = async () => {
+    try {
+      const res = await axios.get('/api/gpm/cores');
+      setGpmCores(res.data?.cores || []);
+    } catch (err) {
+      console.error('Fetch GPM cores error:', err);
+    }
+  };
+
   const fetchConfig = async () => {
     try {
       const res = await axios.get('/api/config');
@@ -1458,13 +1470,16 @@ const App = () => {
     }
   };
 
-  const updateProfileUseGpm = async (id, useGpm) => {
+  // Chọn trình duyệt cho profile: 'playwright' hoặc tên một core GPM. Chọn core
+  // là khoá profile vào đúng core đó.
+  const updateProfileBrowser = async (id, value) => {
+    const body = value === 'playwright' ? { use_gpm: 0 } : { use_gpm: 1, gpm_core: value };
     try {
-      await axios.patch(`/api/profiles/${id}`, { use_gpm: useGpm ? 1 : 0 });
+      await axios.patch(`/api/profiles/${id}`, body);
       fetchData();
     } catch (err) {
-      // Máy chưa có core GPM: server từ chối, báo rõ thay vì im lặng.
-      setMessage({ type: 'error', text: err.response?.data?.error || 'Không bật được Dùng GPM' });
+      // Core không còn trên máy: server từ chối, báo rõ thay vì im lặng.
+      setMessage({ type: 'error', text: err.response?.data?.error || 'Không đổi được trình duyệt' });
       setTimeout(() => setMessage(null), 6000);
     }
   };
@@ -3058,18 +3073,30 @@ const App = () => {
                             />
                           </div>
 
-                          {/* GPM core */}
+                          {/* Trình duyệt: Playwright hoặc một core GPM */}
                           <div className="input-group">
-                            <label style={{ fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: '600', color: 'var(--text-muted)', cursor: 'pointer' }}>
-                              <input
-                                type="checkbox"
-                                checked={p.use_gpm === 1}
-                                onChange={(e) => updateProfileUseGpm(p.id, e.target.checked)}
-                              />
-                              Dùng GPM
-                            </label>
+                            <label style={{ fontSize: '0.8rem', marginBottom: '6px', display: 'block', fontWeight: '600', color: 'var(--text-muted)' }}>Trình duyệt</label>
+                            {(() => {
+                              const current = p.use_gpm === 1 ? (p.gpm_core || '') : 'playwright';
+                              const missing = current && current !== 'playwright' && !gpmCores.some((c) => c.name === current);
+                              return (
+                                <select
+                                  className="input"
+                                  style={{ padding: '8px 12px', fontSize: '0.85rem', width: '100%', boxSizing: 'border-box' }}
+                                  value={current}
+                                  onChange={(e) => updateProfileBrowser(p.id, e.target.value)}
+                                >
+                                  <option value="playwright">Playwright (mặc định)</option>
+                                  {p.use_gpm === 1 && !p.gpm_core && <option value="" disabled>GPM — core mới nhất (chưa khoá)</option>}
+                                  {gpmCores.map((c) => (
+                                    <option key={c.name} value={c.name}>GPM core {c.number} ({c.version})</option>
+                                  ))}
+                                  {missing && <option value={current} disabled>{current} (không còn trên máy)</option>}
+                                </select>
+                              );
+                            })()}
                             <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '4px' }}>
-                              Mở bằng core GPM Login với fingerprint riêng. Chỉ bật cho profile mới hoặc profile thử, không bật cho kênh đang chạy ổn.
+                              Core GPM: fingerprint riêng, khoá vào đúng core đã chọn. Chỉ dùng cho profile mới hoặc profile thử, không đổi cho kênh đang chạy ổn.
                             </div>
                           </div>
 

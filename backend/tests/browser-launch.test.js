@@ -97,6 +97,24 @@ test('two concurrent launches of the same profile: the second is refused', async
     await launchProfileBrowser(dir, { name: 'a', use_gpm: 1 }, baseOptions(), deps({ chromium: slow }));
 });
 
+test('profile pinned to a core launches on that core, not the newest', async () => {
+    const OLD = { name: 'ChromiumCore_v140', number: 140, version: '140.0.0.1', exe: '/fake/ChromiumCore_v140/Google Chrome' };
+    const d = deps({ findCoreByName: (name) => (name === OLD.name ? OLD : null) });
+    const dir = tmp();
+    await launchProfileBrowser(dir, { name: 'a', use_gpm: 1, gpm_core: OLD.name }, baseOptions(), d);
+    assert.equal(d.chromium.calls[0].options.executablePath, OLD.exe);
+    assert.equal(readGpmConfig(dir).gpm.brand.version, OLD.version);
+});
+
+test('profile pinned to a core that is no longer installed fails loudly, no fallback', async () => {
+    const d = deps({ findCoreByName: () => null });
+    await assert.rejects(
+        launchProfileBrowser(tmp(), { name: 'a', use_gpm: 1, gpm_core: 'ChromiumCore_v140' }, baseOptions(), d),
+        /ChromiumCore_v140/
+    );
+    assert.equal(d.chromium.calls.length, 0);
+});
+
 test('GPM core without a readable version fails loudly and never launches', async () => {
     const d = deps({ pickCore: () => ({ ...CORE, version: null }) });
     await assert.rejects(launchProfileBrowser(tmp(), { name: 'a', use_gpm: 1 }, baseOptions(), d), /version/);
