@@ -2430,6 +2430,9 @@ app.post('/api/upload_new_video', async (req, res) => {
 
 app.post('/api/upload-profile', async (req, res) => {
     const { profile_name, video_url } = req.body;
+    // post_now: đăng ngay, không hẹn giờ (dùng cho tool theo dõi kênh YouTube
+    // realtime). Không gửi cờ này thì giữ nguyên hành vi cũ.
+    const uploadOpts = req.body.post_now ? { immediate: true } : {};
 
     if (!profile_name) {
         return res.status(400).json({ error: 'profile_name is required' });
@@ -2900,7 +2903,7 @@ app.post('/api/upload-profile', async (req, res) => {
                         console.log(`[${currentProfile.name}] Segment ${i + 1} rendered. Uploading immediately...`);
 
                         // Upload this single segment immediately
-                        await runSingleProfile(currentProfile, false, 0, false, outputFile);
+                        await runSingleProfile(currentProfile, false, 0, false, outputFile, uploadOpts);
 
                         console.log(`[${currentProfile.name}] Segment ${i + 1}/${numSegments} upload done.`);
                     }
@@ -2997,7 +3000,7 @@ app.post('/api/upload-profile', async (req, res) => {
 
         // Trigger upload in background AFTER responding
         console.log(`[${currentProfile.name}] Triggering runSingleProfile now...`);
-        runSingleProfile(currentProfile, false, 0, false, downloadedFilePath);
+        runSingleProfile(currentProfile, false, 0, false, downloadedFilePath, uploadOpts);
 
     } catch (error) {
         console.error(`Error in /api/upload-profile:`, error.message);
@@ -4354,7 +4357,7 @@ async function fillScheduleInput(page, inputMeta, value, label, log) {
     }
 }
 
-async function runSingleProfile(profile, limitUploads = false, uploadLimitCount = 0, forceUploadAll = false, specificFile = null) {
+async function runSingleProfile(profile, limitUploads = false, uploadLimitCount = 0, forceUploadAll = false, specificFile = null, uploadOpts = {}) {
     if (runningProfiles.has(profile.id)) return;
     runningProfiles.add(profile.id);
 
@@ -4400,7 +4403,7 @@ async function runSingleProfile(profile, limitUploads = false, uploadLimitCount 
             return;
         }
 
-        const uploadedCount = await uploadVideo(profile, actualFolder, videos, limitUploads, uploadLimitCount, forceUploadAll);
+        const uploadedCount = await uploadVideo(profile, actualFolder, videos, limitUploads, uploadLimitCount, forceUploadAll, uploadOpts);
 
         if (uploadedCount > 0) {
             db.prepare('UPDATE profiles SET status = ? WHERE id = ?').run('success', profile.id);
@@ -5258,14 +5261,17 @@ async function runMusicCheck(profile, songs, jobId) {
     }
 }
 
-async function uploadVideo(profile, videoFolder, videos, limitUploads = false, uploadLimitCount = 0, forceUploadAll = false) {
+async function uploadVideo(profile, videoFolder, videos, limitUploads = false, uploadLimitCount = 0, forceUploadAll = false, { immediate = false } = {}) {
     const userDataDir = path.join(PROFILES_DIR, profile.name);
     let uploadedCount = 0;
     let lastScheduledTime = null;
     let hasExistingSchedule = false;
+    // immediate: lượt "đăng ngay" (upload-profile với post_now). Bỏ qua mọi
+    // kiểu lên lịch -- hẹn giờ đăng, lịch nối tiếp, lịch theo profile -- và vì
+    // không đặt giờ nên cũng không cần múi giờ trình duyệt khớp múi giờ máy.
     // Hẹn giờ đăng: 0 nghĩa là tắt, khi bật thì không video nào được đăng ngay,
     // kể cả video đầu của lượt chạy.
-    const postDelayMinutes = getPostDelayMinutes();
+    const postDelayMinutes = immediate ? 0 : getPostDelayMinutes();
     const delayedStart = postDelayMinutes > 0;
 
     // Danh sách nhạc chạy lần lượt: video này lấy bài kế tiếp của video trước,
@@ -5302,7 +5308,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
 
     // Giờ đặt lịch tính theo đồng hồ máy, nên với profile GPM thì múi giờ của
     // trình duyệt phải trùng múi giờ máy, không thì lịch lệch nhiều giờ.
-    const browser = await launchProfileBrowser(userDataDir, profile, browserOptions, { requireMachineTimezone: true });
+    const browser = await launchProfileBrowser(userDataDir, profile, browserOptions, { requireMachineTimezone: !immediate });
     await injectProfileCookies(browser, profile);
 
     const log = (msg) => {
@@ -5339,7 +5345,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
         // tốn một lượt mở trang Content cho những chế độ chạy không dùng tới
         // mốc thời gian này. Khi bật hẹn giờ đăng thì mọi profile đều phải đọc,
         // vì lịch cũ được ưu tiên hơn mốc hẹn giờ.
-        if (delayedStart || (!(limitUploads && uploadLimitCount === 1) && profile.auto_increment_schedule)) {
+        if (delayedStart || (!immediate && !(limitUploads && uploadLimitCount === 1) && profile.auto_increment_schedule)) {
             const existingTime = await checkExistingScheduledTime(page, log);
             if (existingTime) {
                 hasExistingSchedule = true;
@@ -5893,7 +5899,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
             // --- END TASK: Content Check Lite ---
 
             // --- TASK 3: Scheduled Publishing ---
-            if (delayedStart || (!(limitUploads && uploadLimitCount === 1) && profile.auto_increment_schedule)) {
+            if (delayedStart || (!immediate && !(limitUploads && uploadLimitCount === 1) && profile.auto_increment_schedule)) {
                 try {
                     log(`Auto-increment schedule: processing video ${i + 1}...`);
                     if (hasExistingSchedule || delayedStart) {
@@ -5998,7 +6004,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                         );
                     }
                 }
-            } else if (!(limitUploads && uploadLimitCount === 1) && profile.is_scheduled && i >= 3) {
+            } else if (!immediate && !(limitUploads && uploadLimitCount === 1) && profile.is_scheduled && i >= 3) {
                 try {
                     log(`Task 3: Scheduling video ${i + 1}...`);
 
