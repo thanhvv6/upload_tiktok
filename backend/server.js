@@ -29,6 +29,7 @@ import {
 import { parseCookieHeader, hasLiveTikTokSession } from './cookie-utils.js';
 import { launchProfileBrowser } from './browser-launch.js';
 import { resolveGpmSelection, listUsableGpmCores } from './gpm-core.js';
+import { signInToHotmail, parseRowTime } from './hotmail-signin.js';
 import {
     initGroupSchema,
     listGroups,
@@ -70,7 +71,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = 3010;
+const PORT = Number(process.env.PORT) || 3010;
 
 let lastTime = Date.now();
 setInterval(() => {
@@ -328,6 +329,8 @@ const csvImportFields = [
     { name: 'pass', type: 'TEXT' },
     { name: 'email', type: 'TEXT' },
     { name: 'pass_email', type: 'TEXT' },
+    // Mail nhận mã xác minh của Hotmail (mail khôi phục), khác nhau theo từng profile
+    { name: 'backup_email', type: 'TEXT' },
 ];
 for (const field of csvImportFields) {
     try {
@@ -528,8 +531,11 @@ const getPostDelayMinutes = () => {
 };
 
 // Cleanup: Reset any stuck profiles to "idle" on startup
-db.prepare("UPDATE profiles SET status = 'idle' WHERE status IN ('uploading', 'queued', 'logging_in', 'changing_avatar', 'adding_favorite_music')").run();
-console.log('Reset stuck profiles (uploading, queued, logging_in, changing_avatar, adding_favorite_music) to idle');
+// Bản chạy phụ (NO_SCHEDULER=1) không dọn: bản chính có thể đang đăng video thật.
+if (!process.env.NO_SCHEDULER) {
+    db.prepare("UPDATE profiles SET status = 'idle' WHERE status IN ('uploading', 'queued', 'logging_in', 'changing_avatar', 'adding_favorite_music')").run();
+    console.log('Reset stuck profiles (uploading, queued, logging_in, changing_avatar, adding_favorite_music) to idle');
+}
 
 function normalizeGroupId(value) {
     if (value === undefined) return undefined;
@@ -797,8 +803,8 @@ app.post('/api/profiles/import-csv', (req, res) => {
         const insertProfile = db.prepare(`
             INSERT INTO profiles (id, name, status, is_scheduled, auto_increment_schedule,
                 group_id, video_folder, set_music, upload_count, needs_render, remove_title,
-                need_content_check, account_id, pass, email, pass_email, cookies, music_search)
-            VALUES (?, ?, 'idle', 0, 0, ?, ?, 0, 1, 1, 1, 1, ?, ?, ?, ?, ?, ?)
+                need_content_check, account_id, pass, email, pass_email, cookies, music_search, backup_email)
+            VALUES (?, ?, 'idle', 0, 0, ?, ?, 0, 1, 1, 1, 1, ?, ?, ?, ?, ?, ?, ?)
         `);
 
         const existingNames = new Set(
@@ -829,6 +835,7 @@ app.post('/api/profiles/import-csv', (req, res) => {
             let pass = (row.pass || row.password || '').trim() || null;
             let email = (row.email || '').trim() || null;
             let passEmail = (row.pass_email || row.pass_email_password || '').trim() || null;
+            const backupEmail = (row.backup_email || row.recovery_email || row.email_backup || '').trim() || null;
             let cookies = (row.cookies || '').trim() || null;
             let musicSearch = (row.music_search || row.favorite_music || row.music || '').trim() || null;
 
@@ -848,7 +855,7 @@ app.post('/api/profiles/import-csv', (req, res) => {
                 if (videoFolder) {
                     fs.mkdirSync(videoFolder, { recursive: true });
                 }
-                insertProfile.run(id, profileName, groupId, videoFolder, accountId, pass, email, passEmail, cookies, musicSearch);
+                insertProfile.run(id, profileName, groupId, videoFolder, accountId, pass, email, passEmail, cookies, musicSearch, backupEmail);
                 existingNames.add(profileName.toLowerCase());
                 results.imported++;
             } catch (e) {
@@ -1501,7 +1508,7 @@ app.post('/api/system/clear-debug', (req, res) => {
 });
 
 app.patch('/api/profiles/:id', (req, res) => {
-    const { name, video_folder, proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, use_favorite_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video, avatar_image, use_proxy, use_gpm, gpm_core } = req.body;
+    const { name, video_folder, proxy, is_scheduled, auto_increment_schedule, schedule_interval, set_music, use_favorite_music, upload_count, channel_ids, needs_render, remove_title, need_content_check, render_video_long, cookies, music_search, render_concat_video, avatar_image, use_proxy, use_gpm, gpm_core, backup_email } = req.body;
     const profileId = req.params.id;
 
     // Check if profile exists
@@ -1640,6 +1647,9 @@ app.patch('/api/profiles/:id', (req, res) => {
     }
     if (cookies !== undefined) {
         db.prepare('UPDATE profiles SET cookies = ? WHERE id = ?').run(cookies, profileId);
+    }
+    if (backup_email !== undefined) {
+        db.prepare('UPDATE profiles SET backup_email = ? WHERE id = ?').run(String(backup_email ?? '').trim() || null, profileId);
     }
     if (music_search !== undefined) {
         db.prepare('UPDATE profiles SET music_search = ? WHERE id = ?').run(music_search, profileId);
@@ -6920,194 +6930,15 @@ async function retrieveVerificationCode(browser, profile, log, triedCodes = new 
 
         if (!isLoggedIn) {
             log('Hotmail not logged in. Signing in...');
-
-            // Find email input
-            const emailSelectors = [
-                'input[type="email"]',
-                'input[name="loginfmt"]',
-                'input[placeholder*="email" i]',
-                'input[placeholder*="Email"]',
-                'input#i0116',
-            ];
-
-            let emailField = null;
-            for (const sel of emailSelectors) {
-                emailField = await emailPage.waitForSelector(sel, { timeout: 8000, state: 'visible' }).catch(() => null);
-                if (emailField) break;
+            const shotDir = path.join(__dirname, 'login-shots');
+            fs.mkdirSync(shotDir, { recursive: true });
+            const signIn = await signInToHotmail(emailPage, profile, log, {
+                shots: (name) => path.join(shotDir, `${profile.name}-${name}.png`)
+            });
+            if (!signIn.ok) {
+                log(`Hotmail: đăng nhập không xong — ${signIn.reason}`);
+                return null;
             }
-
-            if (!emailField) {
-                const allInputs = await emailPage.$$('input:visible');
-                for (const input of allInputs) {
-                    const type = await input.getAttribute('type').catch(() => 'text');
-                    if (type !== 'password' && type !== 'hidden' && type !== 'submit' && type !== 'checkbox') {
-                        emailField = input;
-                        break;
-                    }
-                }
-            }
-
-            if (!emailField) throw new Error('Could not find Hotmail email input');
-            await emailField.click();
-            await emailField.fill(profile.email);
-            log('Hotmail: email entered');
-
-            // Click Next
-            await emailPage.waitForTimeout(500);
-            const nextBtn = await emailPage.waitForSelector(
-                'input[type="submit"], button[type="submit"], #idSIButton9',
-                { timeout: 5000 }
-            ).catch(() => null);
-            if (nextBtn) {
-                await nextBtn.click();
-                log('Hotmail: clicked Next');
-            }
-
-            // Wait for page transition — MS redirects after email
-            // After email, Microsoft may show different UIs depending on the account:
-            //   Variant A: "Use your password" link is visible directly
-            //   Variant B: "Verify your email" screen with "Use your password" link
-            //   Variant C: "Other ways to sign in" must be clicked first, then "Use your password" appears
-            //   Variant D: "Other ways to sign in" then "Password" option then password field
-            await emailPage.waitForTimeout(4000);
-            const afterNextUrl = emailPage.url();
-            log(`Hotmail: after Next URL = ${afterNextUrl}`);
-
-            // Check if already redirected to inbox (auto-login via session cookie)
-            if (afterNextUrl.includes('/mail') && afterNextUrl.includes('outlook.live.com')) {
-                log('Hotmail: auto-login detected, already on inbox. Skipping password...');
-            } else {
-
-            // --- STEP A: Handle "Other ways to sign in" if present ---
-            // Some MS login variants hide the password option behind this link
-            const otherWaysSelectors = [
-                ':text("Other ways to sign in")',
-                ':text-matches("other ways to sign", "i")',
-                ':text-matches("other ways to sign in", "i")',
-                'a:has-text("Other ways to sign")',
-                'span:has-text("Other ways to sign")',
-                'button:has-text("Other ways to sign")',
-            ];
-            for (const sel of otherWaysSelectors) {
-                const otherWaysBtn = await emailPage.$(sel);
-                if (otherWaysBtn && await otherWaysBtn.isVisible().catch(() => false)) {
-                    await otherWaysBtn.click();
-                    log(`Hotmail: clicked "Other ways to sign in" via ${sel}`);
-                    await emailPage.waitForTimeout(3000);
-                    break;
-                }
-            }
-
-            // --- STEP B: Click "Use your password" or "Password" option ---
-            // After "Other ways to sign in" (or directly), find and click the password option
-            const usePwSelectors = [
-                ':text("Use your password")',
-                ':text("use your password")',
-                ':text("Password")',
-                'a:has-text("password"), button:has-text("password")',
-                'span:has-text("Use your password")',
-                'span:has-text("Password")',
-                '#aadTile, #aadTileTitle',
-            ];
-            for (const sel of usePwSelectors) {
-                const usePwBtn = await emailPage.$(sel);
-                if (usePwBtn && await usePwBtn.isVisible().catch(() => false)) {
-                    await usePwBtn.click();
-                    log(`Hotmail: clicked "Use your password" via ${sel}`);
-                    await emailPage.waitForTimeout(3000);
-                    break;
-                }
-            }
-
-            // --- STEP C: Handle password entry ---
-            // But first check if auto-login redirected us away from login page
-            const afterPwWaitUrl = emailPage.url();
-            if (!afterPwWaitUrl.includes('login') && !afterPwWaitUrl.includes('live.com')) {
-                log('Hotmail: auto-login detected (already on inbox). Skipping password...');
-            } else {
-                // Wait for password field — MS Fluent UI may use #passwordEntry or #i0118
-                let passField = await emailPage.waitForSelector(
-                    'input[type="password"]:visible, input#passwordEntry:visible, input#i0118:visible',
-                    { timeout: 20000 }
-                ).catch(() => null);
-
-                if (passField && profile.pass_email) {
-                    await passField.click();
-                    await passField.fill(profile.pass_email);
-                    log('Hotmail: password entered');
-
-                    await emailPage.waitForTimeout(500);
-                    // Submit button — Fluent UI <button>Next</button> may not have type="submit"
-                    const signInBtn = await emailPage.waitForSelector(
-                        'input[type="submit"]:visible, button[type="submit"]:visible, #idSIButton9, button:has-text("Next"):visible, button:has-text("Sign in"):visible',
-                        { timeout: 8000 }
-                    ).catch(() => null);
-                    if (signInBtn) {
-                        await signInBtn.click();
-                        log('Hotmail: clicked Sign in');
-                    }
-
-                    await emailPage.waitForTimeout(5000);
-                    log(`Hotmail: after sign-in URL = ${emailPage.url()}`);
-
-                    // Dismiss "Stay signed in?" if present
-                    const stayBtn = await emailPage.waitForSelector(
-                        'input[type="submit"]:visible, button[type="submit"]:visible, #idSIButton9, button:has-text("Yes"):visible',
-                        { timeout: 5000 }
-                    ).catch(() => null);
-                    if (stayBtn) {
-                        await stayBtn.click();
-                        log('Hotmail: dismissed "Stay signed in?" prompt');
-                        await emailPage.waitForTimeout(3000);
-                    }
-                } else if (passField && !profile.pass_email) {
-                    log('Hotmail: password field found but no pass_email set. Waiting 60s for manual login...');
-                    await emailPage.waitForTimeout(60000);
-                } else {
-                    // Check if we're already redirected to inbox (auto-login via session cookie)
-                    const currentPwUrl = emailPage.url();
-                    if (!currentPwUrl.includes('login') && !currentPwUrl.includes('live.com')) {
-                        log('Hotmail: password field not needed, already on inbox.');
-                    } else {
-                        // Debug: log all input elements on the page
-                        const debugInfo = await emailPage.evaluate(() => {
-                            const inputs = document.querySelectorAll('input');
-                            const info = [];
-                            for (const inp of inputs) {
-                                if (inp.type === 'hidden' || inp.type === 'submit') continue;
-                                info.push({
-                                    type: inp.type,
-                                    name: inp.getAttribute('name') || '',
-                                    id: inp.id || '',
-                                    placeholder: inp.getAttribute('placeholder') || '',
-                                    visible: inp.offsetParent !== null
-                                });
-                            }
-                            return info;
-                        }).catch(() => []);
-                        log(`Hotmail: debug inputs found: ${JSON.stringify(debugInfo)}`);
-
-                        // Also log visible buttons to help debug
-                        const debugBtns = await emailPage.evaluate(() => {
-                            const buttons = document.querySelectorAll('button, input[type="submit"]');
-                            const info = [];
-                            for (const b of buttons) {
-                                if (b.offsetParent !== null) {
-                                    info.push({ tag: b.tagName, id: b.id || '', text: (b.innerText || b.value || '').substring(0, 60).trim() });
-                                }
-                            }
-                            return info;
-                        }).catch(() => []);
-                        log(`Hotmail: debug visible buttons: ${JSON.stringify(debugBtns)}`);
-
-                        log('Hotmail: password field not found. Waiting 60s for manual login...');
-                        await emailPage.waitForTimeout(60000);
-                    }
-                }
-            }
-
-            } // end else (not auto-login)
-
             log('Hotmail: sign-in step completed');
         } else {
             log('Hotmail: already logged in');
@@ -7124,88 +6955,89 @@ async function retrieveVerificationCode(browser, profile, log, triedCodes = new 
             await emailPage.waitForTimeout(5000);
         }
 
-        // Poll inbox for TikTok verification email
-        log('Polling Hotmail inbox for TikTok verification email...');
+        // Poll TikTok verification email: Inbox (Focused), Other tab and Junk — pick the newest by date
+        log('Polling Hotmail (Inbox, Other, Junk) for TikTok verification email...');
         const maxPollTime = 2 * 60 * 1000;
         const pollStart = Date.now();
-        const processedEmails = new Set();  // email text fingerprints already checked
+        const processedEmails = new Set();  // "source|row text" already checked
+        let mailOrigin = 'https://outlook.live.com';
+        try {
+            const o = new URL(emailPage.url());
+            if (/outlook\.(live|office)\.com$/i.test(o.hostname)) mailOrigin = o.origin;
+        } catch (e) {}
+
+        const MAIL_SOURCES = [
+            { name: 'Inbox', path: 'inbox', tab: null },
+            { name: 'Other', path: 'inbox', tab: '^(other|khác)$' },
+            { name: 'Junk', path: 'junkemail', tab: null },
+        ];
+        const KEYWORDS = ['tiktok', 'tik tok', 'verification code', 'security code', 'login code', 'sign-in code', 'mã xác minh'];
+
+        const openSource = async (src) => {
+            await emailPage.goto(`${mailOrigin}/mail/0/${src.path}`, {
+                waitUntil: 'domcontentloaded', timeout: 20000
+            }).catch(() => null);
+            await emailPage.waitForTimeout(3500);
+            if (!src.tab) return true;
+            const ok = await emailPage.evaluate((re) => {
+                const tab = [...document.querySelectorAll('[role="tab"]')]
+                    .find(e => new RegExp(re, 'i').test((e.innerText || '').trim()));
+                if (!tab) return false;
+                tab.click();
+                return true;
+            }, src.tab).catch(() => false);
+            if (ok) await emailPage.waitForTimeout(2000);
+            return ok;
+        };
+
+        const listRows = () => emailPage.evaluate((kws) => {
+            return [...document.querySelectorAll('div[role="option"]')]
+                .map(el => (el.getAttribute('aria-label') || el.innerText || '').replace(/\s+/g, ' ').trim())
+                .filter(text => text && kws.some(k => text.toLowerCase().includes(k)));
+        }, KEYWORDS).catch(() => []);
 
         while (Date.now() - pollStart < maxPollTime) {
-            // Reload inbox to get latest emails
-            await emailPage.reload({ waitUntil: 'domcontentloaded' }).catch(() => null);
-            await emailPage.waitForTimeout(3000);
+            const candidates = [];
+            for (const src of MAIL_SOURCES) {
+                if (!(await openSource(src))) continue;
+                const rows = await listRows();
+                rows.forEach((text, order) => candidates.push({
+                    src, text, order, ts: parseRowTime(text)
+                }));
+            }
 
-            // Collect text fingerprints of all TikTok emails currently in inbox
-            const emailIds = await emailPage.evaluate(() => {
-                const results = [];
-                const allElements = document.querySelectorAll(
-                    'div[role="option"], div[role="link"], div[class*="row"], ' +
-                    'div[class*="message"], div[class*="item"], span[class*="subject"]'
-                );
-                for (const el of allElements) {
-                    const text = (el.innerText || el.getAttribute('aria-label') || el.textContent || '').toLowerCase();
-                    if (text.includes('tiktok') || text.includes('tik tok')
-                        || text.includes('verification code') || text.includes('security code')
-                        || text.includes('login code') || text.includes('sign-in code')
-                        || text.includes('mã xác minh')) {
-                        // Use first 100 chars as fingerprint (subject + sender, skip relative timestamps)
-                        results.push(text.substring(0, 100).replace(/\d+m(?:in)?\s*ago|just now|\d+:\d+\s*[ap]m/gi, ''));
-                    }
-                }
-                return results;
-            }).catch(() => []);
+            // Newest first (by displayed date/time); unknown date goes last, keep list order within a folder
+            candidates.sort((a, b) => (b.ts ?? -1) - (a.ts ?? -1) || a.order - b.order);
 
-            if (emailIds.length > 0) {
-                log(`Found ${emailIds.length} TikTok email(s) in inbox`);
+            if (candidates.length > 0) {
+                log(`Found ${candidates.length} TikTok email(s): ` + candidates.slice(0, 5)
+                    .map(c => `${c.src.name}@${c.ts ? new Date(c.ts).toISOString().slice(0, 16) : '?'}`).join(', '));
 
-                // Try each unprocessed email, newest first
-                for (let i = 0; i < emailIds.length; i++) {
-                    const emailFingerprint = emailIds[i];
-                    if (processedEmails.has(emailFingerprint)) {
-                        log(`Email #${i + 1} already processed, skipping...`);
-                        continue;
-                    }
-                    processedEmails.add(emailFingerprint);
+                for (const c of candidates) {
+                    const key = `${c.src.name}|${c.text.substring(0, 160)}`;
+                    if (processedEmails.has(key)) continue;
+                    processedEmails.add(key);
 
-                    // Click this specific email by index
-                    const clicked = await emailPage.evaluate((index) => {
-                        const allElements = document.querySelectorAll(
-                            'div[role="option"], div[role="link"], div[class*="row"], ' +
-                            'div[class*="message"], div[class*="item"], span[class*="subject"]'
-                        );
-                        const matches = [];
-                        for (const el of allElements) {
-                            const text = (el.innerText || el.getAttribute('aria-label') || el.textContent || '').toLowerCase();
-                            if (text.includes('tiktok') || text.includes('tik tok')
-                                || text.includes('verification code') || text.includes('security code')
-                                || text.includes('login code') || text.includes('sign-in code')
-                                || text.includes('mã xác minh')) {
-                                matches.push(el);
-                            }
-                        }
-                        if (index < matches.length) {
-                            const clickTarget = matches[index].closest('[role="option"], [role="link"], div[class*="row"], div[class*="message"]') || matches[index];
-                            clickTarget.click();
-                            return true;
-                        }
-                        return false;
-                    }, i).catch(() => false);
-
+                    if (!(await openSource(c.src))) continue;
+                    const clicked = await emailPage.evaluate((text) => {
+                        const row = [...document.querySelectorAll('div[role="option"]')]
+                            .find(el => (el.getAttribute('aria-label') || el.innerText || '').replace(/\s+/g, ' ').trim() === text);
+                        if (!row) return false;
+                        row.click();
+                        return true;
+                    }, c.text).catch(() => false);
                     if (!clicked) continue;
 
-                    log(`Opened TikTok email #${i + 1}, extracting code...`);
+                    log(`Opened TikTok email in ${c.src.name}, extracting code...`);
                     await emailPage.waitForTimeout(5000);
 
                     const code = await emailPage.evaluate(() => {
-                        // Read ONLY the opened message. document.body also holds the inbox list
-                        // previews, so a body-wide regex returns the same list-preview number
-                        // for every email (the "763040 for email #1 and #2" failure).
+                        // Read ONLY the opened message; document.body also holds list previews.
                         const pane = document.querySelector(
                             '[aria-label="Message body"], [id^="UniqueMessageBody"], div[role="document"], [data-app-section="ConversationContainer"]'
                         );
                         const source = pane ? (pane.innerText || '') : (document.body.innerText || '');
                         const body = source.replace(/\s+/g, ' ');
-                        window.__codeSource = pane ? 'pane' : 'body';
                         const patterns = [
                             /\b(\d{6})\b/,
                             /\b(\d{5})\b/,
@@ -7217,40 +7049,24 @@ async function retrieveVerificationCode(browser, profile, log, triedCodes = new 
                         for (const pattern of patterns) {
                             const match = body.match(pattern);
                             if (match && match[1]) {
-                                const code = match[1];
+                                const v = match[1];
                                 const blocked = ['2022', '2023', '2024', '2025', '2026', '2027', '2028'];
-                                if (!blocked.includes(code) && code.length >= 4 && code.length <= 6) {
-                                    return code;
-                                }
+                                if (!blocked.includes(v) && v.length >= 4 && v.length <= 6) return v;
                             }
                         }
                         return null;
-                    });
+                    }).catch(() => null);
 
                     if (code && !triedCodes.has(code)) {
                         triedCodes.add(code);
-                        const src = await emailPage.evaluate(() => window.__codeSource).catch(() => '?');
-                        log(`Verification code extracted from email #${i + 1} (from ${src}): ${code}`);
+                        log(`Verification code extracted from ${c.src.name}: ${code}`);
                         return code;
-                    } else if (code) {
-                        log(`Email #${i + 1} code ${code} already tried, checking next email...`);
-                        // Go back to inbox to try next email
-                        await emailPage.goto('https://outlook.live.com/mail/', {
-                            waitUntil: 'domcontentloaded', timeout: 15000
-                        }).catch(() => null);
-                        await emailPage.waitForTimeout(3000);
-                    } else {
-                        log(`Email #${i + 1}: could not extract code, checking next...`);
-                        await emailPage.goto('https://outlook.live.com/mail/', {
-                            waitUntil: 'domcontentloaded', timeout: 15000
-                        }).catch(() => null);
-                        await emailPage.waitForTimeout(3000);
                     }
+                    log(code ? `${c.src.name} email code ${code} already tried, next...` : `${c.src.name} email: could not extract code, next...`);
                 }
-
                 log('All visible TikTok emails processed, waiting for new email...');
             } else {
-                log('No TikTok emails in inbox yet, waiting 10s...');
+                log('No TikTok emails in Inbox/Other/Junk yet, waiting 10s...');
             }
 
             await emailPage.waitForTimeout(10000);
@@ -7533,7 +7349,8 @@ async function runTikTokLogin(profile) {
             // Check for errors
             const errorTexts = [
                 'incorrect password', 'wrong password', 'too many attempts',
-                'does not exist', 'account not found', 'suspended', 'banned'
+                'does not exist', 'account not found', 'suspended', 'banned',
+                'internal server error'
             ];
             const bodyText = pageState.bodyText;
             for (const errText of errorTexts) {
@@ -8065,7 +7882,8 @@ function checkAndRunSchedules() {
 }
 
 // Run every minute (offset by a few seconds to avoid missing the boundary if execution is slow)
-setInterval(checkAndRunSchedules, 60000);
+// Bản chạy phụ để thử (PORT khác, NO_SCHEDULER=1) không được tự chạy lịch đăng: bản chính đã làm việc đó
+if (!process.env.NO_SCHEDULER) setInterval(checkAndRunSchedules, 60000);
 
 // ─── STATS FEATURE ───────────────────────────────────────────────────────────
 
