@@ -198,33 +198,31 @@ test('launch without proxy after proxy alignment keeps config and warns', async 
     assert.equal(d.chromium.calls.length, 1);
 });
 
-test('requireMachineTimezone refuses a timezone whose offset differs from the machine', async () => {
-    const d = deps({ resolveGeo: async () => geoIn(FOREIGN_TZ), requireMachineTimezone: true });
-    await assert.rejects(launchProfileBrowser(tmp(), { name: 'a', use_gpm: 1 }, baseOptions({ proxy: PROXY }), d), /múi giờ/);
-    assert.equal(d.chromium.calls.length, 0);
-});
-
-test('requireMachineTimezone accepts the machine timezone', async () => {
-    const d = deps({ resolveGeo: async () => geoIn(MACHINE_TZ), requireMachineTimezone: true });
-    await launchProfileBrowser(tmp(), { name: 'a', use_gpm: 1 }, baseOptions({ proxy: PROXY }), d);
+test('a foreign proxy timezone no longer blocks launch and is exposed as scheduleTimeZone', async () => {
+    const d = deps({ resolveGeo: async () => geoIn(FOREIGN_TZ) });
+    const ctx = await launchProfileBrowser(tmp(), { name: 'a', use_gpm: 1 }, baseOptions({ proxy: PROXY }), d);
     assert.equal(d.chromium.calls.length, 1);
+    assert.equal(ctx.scheduleTimeZone, FOREIGN_TZ);
 });
 
-test('requireMachineTimezone skips the check when the config timezone is empty', async () => {
+test('scheduleTimeZone follows the proxy timezone even when it equals the machine one', async () => {
+    const ctx = await launchProfileBrowser(tmp(), { name: 'a', use_gpm: 1 }, baseOptions({ proxy: PROXY }), deps({ resolveGeo: async () => geoIn(MACHINE_TZ) }));
+    assert.equal(ctx.scheduleTimeZone, MACHINE_TZ);
+});
+
+test('scheduleTimeZone is null when the GPM config has no timezone', async () => {
     const dir = tmp();
     await launchProfileBrowser(dir, { name: 'a', use_gpm: 1 }, baseOptions(), deps());
     const cfg = readGpmConfig(dir);
     cfg.gpm.timezone = '';
     writeGpmConfig(dir, cfg);
-    const d = deps({ requireMachineTimezone: true });
-    await launchProfileBrowser(dir, { name: 'a', use_gpm: 1 }, baseOptions(), d);
-    assert.equal(d.chromium.calls.length, 1);
+    const ctx = await launchProfileBrowser(dir, { name: 'a', use_gpm: 1 }, baseOptions(), deps());
+    assert.equal(ctx.scheduleTimeZone, null);
 });
 
-test('foreign timezone is fine without requireMachineTimezone', async () => {
-    const d = deps({ resolveGeo: async () => geoIn(FOREIGN_TZ) });
-    await launchProfileBrowser(tmp(), { name: 'a', use_gpm: 1 }, baseOptions({ proxy: PROXY }), d);
-    assert.equal(d.chromium.calls.length, 1);
+test('scheduleTimeZone is null for a plain Playwright profile (follows the machine clock)', async () => {
+    const ctx = await launchProfileBrowser(tmp(), { name: 'a', use_gpm: 0 }, baseOptions(), deps());
+    assert.equal(ctx.scheduleTimeZone, null);
 });
 
 test('second launch keeps the same seeds and window size', async () => {

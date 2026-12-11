@@ -26,12 +26,17 @@ test('open-profile lands on TikTok Studio, never the home page', () => {
     assert.deepEqual(gotos, ['https://www.tiktok.com/tiktokstudio']);
 });
 
-test('uploadVideo launches with the machine-timezone guard', () => {
+test('uploadVideo fills and reads schedules in the browser timezone, with no machine-timezone guard', () => {
+    // Form đặt lịch của TikTok chạy theo múi giờ của trình duyệt (GPM theo IP của VPN), không theo đồng hồ máy.
     const src = read('server.js');
     const start = src.indexOf('async function uploadVideo(');
     assert.ok(start >= 0, 'uploadVideo not found');
-    const call = src.indexOf('launchProfileBrowser(', start);
-    assert.ok(call >= 0, 'uploadVideo does not call launchProfileBrowser');
-    const end = src.indexOf(';', call);
-    assert.match(src.slice(call, end), /requireMachineTimezone:\s*true/);
+    const body = src.slice(start);
+    assert.match(body, /const scheduleZone = browser\.scheduleTimeZone \|\| null/);
+    assert.equal(/requireMachineTimezone/.test(src), false);
+    // Mọi chỗ điền/đọc giờ phải mang múi giờ đó, không được sót chỗ nào dùng giờ máy.
+    for (const m of src.matchAll(/formatScheduleValue\([^;]*\);/g)) assert.match(m[0], /scheduleZone\)/, m[0]);
+    assert.match(src, /parseScheduleValue\(defaultDate, defaultTime, new Date\(\), scheduleZone\)/);
+    assert.match(src, /parseStudioScheduleLabel\(timeText, new Date\(\), timeZone\)/);
+    assert.match(src, /checkExistingScheduledTime\(page, log, 5, scheduleZone\)/);
 });

@@ -4672,7 +4672,7 @@ const STUDIO_CONTENT_RENDER_TIMEOUT = 45000;
  * chắn; hết lượt mà vẫn không đọc được thì ném lỗi để dừng upload, vì lên lịch
  * khi không biết loạt cũ đang nằm ở đâu sẽ đè chồng lên chúng.
  */
-async function checkExistingScheduledTime(page, log, maxAttempts = 5) {
+async function checkExistingScheduledTime(page, log, maxAttempts = 5, timeZone = null) {
     log(`[Content Check] Reading TikTok Studio Content for pending schedules (max ${maxAttempts} attempts)...`);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -4719,7 +4719,7 @@ async function checkExistingScheduledTime(page, log, maxAttempts = 5) {
                 const timeText = (rawText || '').trim();
                 if (!timeText) continue;
 
-                const parsed = parseStudioScheduleLabel(timeText);
+                const parsed = parseStudioScheduleLabel(timeText, new Date(), timeZone);
                 if (!parsed) {
                     log(`[Content Check] Unreadable scheduled label "${timeText}". Skipping this row.`);
                     continue;
@@ -5316,9 +5316,11 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
         }
     }
 
-    // Giờ đặt lịch tính theo đồng hồ máy, nên với profile GPM thì múi giờ của
-    // trình duyệt phải trùng múi giờ máy, không thì lịch lệch nhiều giờ.
-    const browser = await launchProfileBrowser(userDataDir, profile, browserOptions, { requireMachineTimezone: !immediate });
+    const browser = await launchProfileBrowser(userDataDir, profile, browserOptions);
+    // Form đặt lịch của TikTok điền theo múi giờ của trình duyệt. Profile GPM chạy theo IP thoát của
+    // proxy/VPN (không nhất thiết trùng đồng hồ máy), nên mốc hẹn được đổi sang múi giờ đó khi điền
+    // và khi đọc lại lịch trên Studio. null = trình duyệt thường, theo đồng hồ máy.
+    const scheduleZone = browser.scheduleTimeZone || null;
     await injectProfileCookies(browser, profile);
 
     const log = (msg) => {
@@ -5356,7 +5358,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
         // mốc thời gian này. Khi bật hẹn giờ đăng thì mọi profile đều phải đọc,
         // vì lịch cũ được ưu tiên hơn mốc hẹn giờ.
         if (delayedStart || (!immediate && !(limitUploads && uploadLimitCount === 1) && profile.auto_increment_schedule)) {
-            const existingTime = await checkExistingScheduledTime(page, log);
+            const existingTime = await checkExistingScheduledTime(page, log, 5, scheduleZone);
             if (existingTime) {
                 hasExistingSchedule = true;
 
@@ -5941,8 +5943,8 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                         lastScheduledTime = lastScheduledTime
                             ? computeAutoIncrementTime({ lastScheduledTime, intervalMinutes: intervalMin, now: new Date(), minLeadMinutes: SCHEDULE_MIN_LEAD_MINUTES })
                             : computeDelayedFirstTime({ delayMinutes: postDelayMinutes });
-                        const dateValue = formatScheduleValue(lastScheduledTime, 'date', scheduleInputs.date || {});
-                        const timeValue = formatScheduleValue(lastScheduledTime, 'time', scheduleInputs.time || {});
+                        const dateValue = formatScheduleValue(lastScheduledTime, 'date', scheduleInputs.date || {}, scheduleZone);
+                        const timeValue = formatScheduleValue(lastScheduledTime, 'time', scheduleInputs.time || {}, scheduleZone);
 
                         log(`Video ${i + 1}: Scheduling at ${dateValue} ${timeValue} (${batchLabel}).`);
                         await fillScheduleInput(page, scheduleInputs.date, dateValue, 'Date', log);
@@ -5971,7 +5973,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                             const { dateText: defaultDate, timeText: defaultTime } = await readDefaultSchedule(page, scheduleInputs);
                             log(`TikTok default schedule: ${defaultDate} ${defaultTime}`);
 
-                            lastScheduledTime = parseScheduleValue(defaultDate, defaultTime);
+                            lastScheduledTime = parseScheduleValue(defaultDate, defaultTime, new Date(), scheduleZone);
                             if (lastScheduledTime) {
                                 // Mốc do TikTok tự điền, ta không sửa — vẫn là
                                 // lịch thật của video này.
@@ -5985,8 +5987,8 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                             // Video 3+: Increment by intervalMinutes (5 or 10 mins)
                             const intervalMin = profile.schedule_interval || 5;
                             lastScheduledTime = computeAutoIncrementTime({ lastScheduledTime, intervalMinutes: intervalMin });
-                            const dateValue = formatScheduleValue(lastScheduledTime, 'date', scheduleInputs.date || {});
-                            const timeValue = formatScheduleValue(lastScheduledTime, 'time', scheduleInputs.time || {});
+                            const dateValue = formatScheduleValue(lastScheduledTime, 'date', scheduleInputs.date || {}, scheduleZone);
+                            const timeValue = formatScheduleValue(lastScheduledTime, 'time', scheduleInputs.time || {}, scheduleZone);
 
                             log(`Setting incremented schedule: ${dateValue} ${timeValue}`);
                             await fillScheduleInput(page, scheduleInputs.date, dateValue, 'Date', log);
@@ -6027,8 +6029,8 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                     });
 
                     if (lastScheduledTime) {
-                        const dateStr = formatScheduleValue(lastScheduledTime, 'date');
-                        const timeStr = formatScheduleValue(lastScheduledTime, 'time');
+                        const dateStr = formatScheduleValue(lastScheduledTime, 'date', {}, scheduleZone);
+                        const timeStr = formatScheduleValue(lastScheduledTime, 'time', {}, scheduleZone);
                         log(`Target schedule (Local): ${dateStr} ${timeStr}`);
 
                         // 2. Click "Schedule" radio
@@ -6046,8 +6048,8 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
 
                         // 3. Resolve visible date/time inputs and fill them via Playwright
                         const scheduleInputs = await resolveScheduleInputs(page, log);
-                        const resolvedDateValue = formatScheduleValue(lastScheduledTime, 'date', scheduleInputs.date || {});
-                        const resolvedTimeValue = formatScheduleValue(lastScheduledTime, 'time', scheduleInputs.time || {});
+                        const resolvedDateValue = formatScheduleValue(lastScheduledTime, 'date', scheduleInputs.date || {}, scheduleZone);
+                        const resolvedTimeValue = formatScheduleValue(lastScheduledTime, 'time', scheduleInputs.time || {}, scheduleZone);
 
                         await fillScheduleInput(page, scheduleInputs.date, resolvedDateValue, 'Date', log);
                         await fillScheduleInput(page, scheduleInputs.time, resolvedTimeValue, 'Time', log);

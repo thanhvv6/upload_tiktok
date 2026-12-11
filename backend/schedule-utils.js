@@ -1,6 +1,58 @@
 const pad = (value) => String(value).padStart(2, '0');
 
 /**
+ * Giờ treo tường của một mốc thời gian trong múi giờ IANA `timeZone`.
+ *
+ * Form đặt lịch của TikTok điền theo "Local Time" = múi giờ của TRÌNH DUYỆT,
+ * mà trình duyệt GPM chạy theo IP thoát của proxy (Mexico thì America/Mexico_City)
+ * chứ không theo đồng hồ máy. Mốc lịch vẫn là một thời điểm tuyệt đối; chỉ con số
+ * điền vào ô ngày/giờ là phải đổi sang múi giờ của trình duyệt.
+ */
+const zoneFormatters = new Map();
+function zoneFormatter(timeZone) {
+    let f = zoneFormatters.get(timeZone);
+    if (!f) {
+        try {
+            f = new Intl.DateTimeFormat('en-US', {
+                timeZone, hourCycle: 'h23',
+                year: 'numeric', month: '2-digit', day: '2-digit',
+                hour: '2-digit', minute: '2-digit', second: '2-digit'
+            });
+        } catch (e) {
+            // Đừng lặng lẽ rơi về giờ máy: điền sai múi giờ thì lịch lệch nhiều giờ mà TikTok vẫn nhận.
+            throw new Error(`Múi giờ không hợp lệ: "${timeZone}"`);
+        }
+        zoneFormatters.set(timeZone, f);
+    }
+    return f;
+}
+
+export function zonedFields(date, timeZone) {
+    const parts = Object.fromEntries(zoneFormatter(timeZone).formatToParts(date).map((p) => [p.type, p.value]));
+    return {
+        year: +parts.year, month: +parts.month, day: +parts.day,
+        hours: +parts.hour, minutes: +parts.minute, seconds: +parts.second
+    };
+}
+
+const localFields = (date) => ({
+    year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate(),
+    hours: date.getHours(), minutes: date.getMinutes(), seconds: date.getSeconds()
+});
+
+/** Thời điểm tuyệt đối ứng với giờ treo tường `fields` ở múi giờ `timeZone`. */
+export function zonedTimeToDate({ year, month, day, hours, minutes }, timeZone) {
+    const wall = Date.UTC(year, month - 1, day, hours, minutes, 0);
+    const offsetAt = (ms) => {
+        const f = zonedFields(new Date(ms), timeZone);
+        return Date.UTC(f.year, f.month - 1, f.day, f.hours, f.minutes, f.seconds) - Math.floor(ms / 1000) * 1000;
+    };
+    // Hai vòng: vòng hai sửa lại khi mốc đoán đầu nằm bên kia ranh giới đổi giờ mùa hè.
+    const first = wall - offsetAt(wall);
+    return new Date(wall - offsetAt(first));
+}
+
+/**
  * Mọi mốc lịch đều rơi vào bội số 5 phút.
  *
  * Không phải để cho đẹp: ô giờ của TikTok là một time picker, và trong 4490 lần
@@ -174,17 +226,18 @@ export function inferScheduleFieldKind(meta = {}) {
 }
 
 
-export function formatScheduleValue(date, kind, meta = {}) {
+export function formatScheduleValue(date, kind, meta = {}, timeZone = null) {
     if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
         throw new Error('Invalid schedule date');
     }
 
     const hint = getScheduleHintText(meta);
-    const year = date.getFullYear();
-    const month = pad(date.getMonth() + 1);
-    const day = pad(date.getDate());
-    const hours = date.getHours();
-    const minutes = pad(date.getMinutes());
+    const f = timeZone ? zonedFields(date, timeZone) : localFields(date);
+    const year = f.year;
+    const month = pad(f.month);
+    const day = pad(f.day);
+    const hours = f.hours;
+    const minutes = pad(f.minutes);
 
     if (kind === 'time') {
         if (/\b(am|pm)\b/.test(hint)) {
@@ -216,7 +269,7 @@ export function sortScheduleInputs(inputs = []) {
 /**
  * Attempts to parse a date and time string from TikTok inputs back into a Date object.
  */
-export function parseScheduleValue(dateStr, timeStr, now = new Date()) {
+export function parseScheduleValue(dateStr, timeStr, now = new Date(), timeZone = null) {
     if (!dateStr || !timeStr) return null;
 
     try {
@@ -253,17 +306,12 @@ export function parseScheduleValue(dateStr, timeStr, now = new Date()) {
         // date overflows whenever today's day-of-month does not exist in the
         // target month -- on Aug 31, setMonth(September) lands on Oct 1, which
         // pushed the whole schedule a month out for runs just before midnight.
-        const date = new Date(
-            year || now.getFullYear(),
-            month ? month - 1 : now.getMonth(),
-            day || now.getDate(),
-            hours,
-            minutes,
-            0,
-            0
-        );
-
-        return date;
+        const today = timeZone ? zonedFields(now, timeZone) : localFields(now);
+        const y = year || today.year;
+        const m = month || today.month;
+        const d = day || today.day;
+        if (timeZone) return zonedTimeToDate({ year: y, month: m, day: d, hours, minutes }, timeZone);
+        return new Date(y, m - 1, d, hours, minutes, 0, 0);
     } catch (e) {
         console.error('Error parsing schedule value:', e);
         return null;
@@ -305,7 +353,7 @@ function readMonthAndDay(datePart) {
  * trong năm hiện tại, và V8 mặc định năm 2001 cho chuỗi kiểu "Jul 13, 3:30 PM",
  * đẩy toàn bộ lịch nối tiếp về quá khứ 25 năm.
  */
-export function parseStudioScheduleLabel(text, now = new Date()) {
+export function parseStudioScheduleLabel(text, now = new Date(), timeZone = null) {
     if (!text || typeof text !== 'string') return null;
 
     const cleaned = text
@@ -342,13 +390,19 @@ export function parseStudioScheduleLabel(text, now = new Date()) {
     const { month, day } = monthDay;
     if (!(month >= 0 && month <= 11) || !(day >= 1 && day <= 31)) return null;
 
+    // Nhãn trên Studio hiện theo múi giờ của trình duyệt, nên đọc ngược cũng theo múi giờ đó.
+    const fieldsOf = (date) => (timeZone ? zonedFields(date, timeZone) : localFields(date));
     const build = (year) => {
-        const date = new Date(year, month, day, hours, minutes, 0, 0);
+        const date = timeZone
+            ? zonedTimeToDate({ year, month: month + 1, day, hours, minutes }, timeZone)
+            : new Date(year, month, day, hours, minutes, 0, 0);
         // Ngày không tồn tại (31/02, 29/02 năm thường) bị Date tự tràn sang
         // tháng sau — loại bỏ thay vì trả về mốc sai.
-        if (date.getMonth() !== month || date.getDate() !== day) return null;
+        const f = fieldsOf(date);
+        if (f.month !== month + 1 || f.day !== day) return null;
         return date;
     };
+    const nowYear = fieldsOf(now).year;
 
     if (explicitYearMatch) return build(Number(explicitYearMatch[1]));
 
@@ -361,9 +415,9 @@ export function parseStudioScheduleLabel(text, now = new Date()) {
     // xứng lại cũng vá luôn chiều ngược: nhãn "Dec 27" đọc vào đầu tháng 1 giờ
     // ra tháng 12 vừa rồi, chứ không phải tháng 12 gần một năm nữa.
     const candidates = [
-        build(now.getFullYear() - 1),
-        build(now.getFullYear()),
-        build(now.getFullYear() + 1)
+        build(nowYear - 1),
+        build(nowYear),
+        build(nowYear + 1)
     ].filter(Boolean);
     if (candidates.length === 0) return null;
 

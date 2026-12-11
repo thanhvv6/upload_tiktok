@@ -21,7 +21,6 @@ import {
     applyProxyGeo,
     writeGpmConfig,
     validateGpmConfig,
-    utcOffsetMinutes,
     windowSizeFor
 } from './gpm-config.js';
 import { resolveProxyGeo } from './proxy-geo.js';
@@ -86,7 +85,6 @@ export async function prepareGpmProfile(userDataDir, profile, options, deps = {}
         findCoreByName = findGpmCoreByName,
         loadTemplate = loadGpmTemplate,
         resolveGeo = resolveProxyGeo,
-        requireMachineTimezone = false,
         log = (msg) => console.log(`[${profile?.name}] ${msg}`)
     } = deps;
 
@@ -131,14 +129,6 @@ export async function prepareGpmProfile(userDataDir, profile, options, deps = {}
     for (const w of warnings) log(`Cảnh báo cấu hình GPM: ${w}`);
     if (errors.length > 0) throw new Error(`Cấu hình GPM không hợp lệ: ${errors.join('; ')}`);
 
-    if (requireMachineTimezone && config.gpm.timezone) {
-        const browserOffset = utcOffsetMinutes(config.gpm.timezone);
-        const machineOffset = -new Date().getTimezoneOffset();
-        if (browserOffset !== machineOffset) {
-            throw new Error(`Múi giờ của trình duyệt (${config.gpm.timezone}) lệch múi giờ máy: giờ đặt lịch được tính theo đồng hồ máy nên sẽ lệch ${(browserOffset - machineOffset) / 60} giờ. Chưa chạy upload cho profile này.`);
-        }
-    }
-
     return { core, created, config };
 }
 
@@ -157,8 +147,16 @@ export async function launchProfileBrowser(userDataDir, profile, options, deps =
     launching.add(key);
     try {
         if (fs.existsSync(userDataDir)) cleanSingletonLock(userDataDir, deps);
-        if (wantsGpm(profile)) await prepareGpmProfile(userDataDir, profile, options, deps);
-        return await chromium.launchPersistentContext(userDataDir, options);
+        let scheduleTimeZone = null;
+        if (wantsGpm(profile)) {
+            const { config } = await prepareGpmProfile(userDataDir, profile, options, deps);
+            scheduleTimeZone = config?.gpm?.timezone || null;
+        }
+        const context = await chromium.launchPersistentContext(userDataDir, options);
+        // Múi giờ mà form đặt lịch của TikTok ("Local Time") đang hiểu: GPM chạy theo IP thoát
+        // của proxy, trình duyệt thường chạy theo đồng hồ máy (null). Dùng để đổi giờ hẹn khi điền.
+        try { Object.defineProperty(context, 'scheduleTimeZone', { value: scheduleTimeZone, enumerable: false, configurable: true }); } catch { /* context đóng băng: coi như giờ máy */ }
+        return context;
     } finally {
         launching.delete(key);
     }

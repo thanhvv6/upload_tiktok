@@ -5,6 +5,11 @@ import {
     POST_DELAY_MAX_MINUTES,
     STUDIO_MAX_PENDING_DAYS,
     computeNextScheduledTime,
+    zonedFields,
+    zonedTimeToDate,
+    formatScheduleValue as formatSV,
+    parseScheduleValue as parseSV,
+    parseStudioScheduleLabel as parseLabel,
     computeAutoIncrementTime,
     computeDelayedFirstTime,
     inferScheduleFieldKind,
@@ -435,4 +440,73 @@ test('pickPendingScheduleAnchor handles a single pending slot or none at all', (
     assert.equal(pickPendingScheduleAnchor([onlySlot]).anchor.toISOString(), onlySlot.toISOString());
     assert.equal(pickPendingScheduleAnchor([]).anchor, null);
     assert.equal(pickPendingScheduleAnchor([]).outlier, null);
+});
+
+
+// ---- Điền/đọc lịch theo múi giờ của trình duyệt (VPN ở nước khác múi giờ máy) ----
+
+const MX = 'America/Mexico_City';   // UTC-6, không đổi giờ mùa hè từ 2022
+const instant = (iso) => new Date(iso);
+
+test('zonedFields reads wall-clock fields in the given zone', () => {
+    assert.deepEqual(zonedFields(instant('2026-12-11T14:00:00Z'), MX), { year: 2026, month: 12, day: 11, hours: 8, minutes: 0, seconds: 0 });
+    // Qua nửa đêm: ngày cũng đổi theo.
+    const f = zonedFields(instant('2026-12-11T03:30:00Z'), MX);
+    assert.deepEqual([f.year, f.month, f.day, f.hours, f.minutes], [2026, 12, 10, 21, 30]);
+});
+
+test('formatScheduleValue without a zone keeps using the machine clock', () => {
+    const d = new Date(2026, 11, 11, 21, 5);
+    assert.equal(formatSV(d, 'time'), '21:05');
+    assert.equal(formatSV(d, 'date'), '2026-12-11');
+});
+
+test('formatScheduleValue fills time and date in the browser zone', () => {
+    const d = instant('2026-12-11T03:30:00Z');   // 10:30 giờ Việt Nam, 21:30 ngày 10 ở Mexico
+    assert.equal(formatSV(d, 'time', {}, MX), '21:30');
+    assert.equal(formatSV(d, 'date', {}, MX), '2026-12-10');
+    assert.equal(formatSV(d, 'time', { placeholder: 'hh:mm AM/PM' }, MX), '9:30 PM');
+    assert.equal(formatSV(d, 'date', { placeholder: 'dd / mm / yyyy' }, MX), '10/12/2026');
+});
+
+test('formatScheduleValue rejects an unknown zone instead of silently using the machine clock', () => {
+    assert.throws(() => formatSV(new Date(), 'time', {}, 'Not/AZone'), /Múi giờ không hợp lệ/);
+});
+
+// Giờ 01:00-01:59 lúc lùi đồng hồ xuất hiện hai lần nên không đảo ngược được duy nhất; các mốc dưới đây tránh vùng đó.
+test('zonedTimeToDate is the inverse of zonedFields, including around DST changes', () => {
+    for (const zone of [MX, 'America/New_York', 'Europe/Berlin', 'Asia/Kolkata', 'Pacific/Chatham', 'Australia/Sydney']) {
+        for (const iso of ['2026-03-08T06:30:00Z', '2026-03-08T07:30:00Z', '2026-11-01T05:30:00Z', '2026-11-01T07:30:00Z', '2026-12-11T14:00:00Z', '2026-06-30T23:55:00Z']) {
+            const d = instant(iso);
+            const f = zonedFields(d, zone);
+            assert.equal(zonedTimeToDate(f, zone).toISOString(), d.toISOString(), `${zone} ${iso}`);
+        }
+    }
+});
+
+test('parseScheduleValue reads TikTok default values in the browser zone', () => {
+    const now = instant('2026-12-11T10:00:00Z');
+    assert.equal(parseSV('2026-12-11', '08:15', now, MX).toISOString(), '2026-12-11T14:15:00.000Z');
+    assert.equal(parseSV('12/11/2026', '8:15 AM', now, MX).toISOString(), '2026-12-11T14:15:00.000Z');
+    // Thiếu ngày thì lấy ngày hiện tại THEO MÚI GIỜ ĐÓ, không phải theo giờ máy.
+    assert.equal(parseSV('', '08:15', now, MX), null);
+});
+
+test('parseStudioScheduleLabel reads labels in the browser zone and round-trips with formatScheduleValue', () => {
+    const now = instant('2026-12-11T10:00:00Z');
+    assert.equal(parseLabel('Scheduled for Dec 11, 8:00 AM', now, MX).toISOString(), '2026-12-11T14:00:00.000Z');
+    // Năm không có trong nhãn: chọn năm gần hiện tại nhất, tính ở múi giờ đó (31/12 → 1/1).
+    const nye = instant('2027-01-01T04:00:00Z');   // còn 31/12/2026 ở Mexico
+    assert.equal(parseLabel('Dec 31, 11:00 PM', nye, MX).toISOString(), '2027-01-01T05:00:00.000Z');
+    const target = instant('2026-12-12T01:35:00Z');
+    const label = `${formatSV(target, 'date', {}, MX)} ${formatSV(target, 'time', {}, MX)}`;
+    assert.equal(label, '2026-12-11 19:35');
+    assert.equal(parseLabel('Dec 11, 7:35 PM', now, MX).toISOString(), target.toISOString());
+});
+
+test('parseStudioScheduleLabel without a zone behaves as before', () => {
+    const now = new Date(2026, 11, 11, 10, 0);
+    const got = parseLabel('Dec 11, 8:00 AM', now);
+    assert.equal(got.getHours(), 8);
+    assert.equal(got.getDate(), 11);
 });
