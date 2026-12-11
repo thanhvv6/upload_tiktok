@@ -58,6 +58,7 @@ import {
     musicEntryMatches
 } from './music-list.js';
 import { isBrowserGone, ScheduleNotSetError } from './run-errors.js';
+import { waitForUploadReady, UploadStuckError, MAX_UPLOAD_RETRIES, findRetryDialog } from './upload-wait.js';
 import { getFolderVideoStatus } from './video-folder-status.js';
 import {
   createJob, getJob, addClient, removeClient,
@@ -5570,6 +5571,33 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
             // Gọi lần 2 để đảm bảo popup đã được dismiss (popup có thể xuất hiện chậm)
             await dismissPopups(page);
 
+            // Popup tải lỗi của TikTok ("Couldn't upload").
+            const { dialog: retryDialog, retryButton } = findRetryDialog(page);
+            const hasRetryDialog = () => retryDialog.isVisible().catch(() => false);
+            const uploadWaitDeps = {
+                sleep: () => page.waitForTimeout(2000),
+                hasDiscardDialog: () => page.locator('div.TUXModal, div[role="dialog"]')
+                    .filter({ hasText: 'Discard this post' }).first().isVisible().catch(() => false),
+                hasRetryDialog,
+                clickRetry: async (attempt) => {
+                    const text = (await retryDialog.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+                    log(`Upload failed popup: "${text}". Clicking Retry (${attempt}/${MAX_UPLOAD_RETRIES})...`);
+                    await retryButton.click({ timeout: 5000 })
+                        .catch((e) => log(`Could not click Retry: ${e.message.split('\n')[0]}`));
+                },
+                dismiss: async () => {
+                    await dismissPopups(page);
+                    await dismissOnboardingModals(page, log);
+                },
+                // Kiểm tra upload xong: Post button enabled và hiển thị
+                isReady: async () => {
+                    const postBtn = await page.$(POST_BUTTON_READY);
+                    if (!postBtn || !await postBtn.isVisible()) return false;
+                    log('Upload complete (Post button is enabled and visible).');
+                    return true;
+                },
+            };
+
             // Wait for upload to complete (Cancel button detaches)
             // Chạy dismissPopups liên tục trong khi đợi để tránh popup block upload
             try {
@@ -5583,19 +5611,9 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                         cancelDetected = true;
                     } catch (_) { /* no specific upload cancel found */ }
 
-                    // Loop dismiss popups mỗi 2s trong khi đợi Post button ready
-                    for (let i = 0; i < 600; i++) { // max 20 phút
-                        await page.waitForTimeout(2000);
-                        await dismissPopups(page);
-                        await dismissOnboardingModals(page, log);
-
-                        // Kiểm tra upload xong: Post button enabled và Cancel của upload progress biến mất
-                        const postBtn = await page.$('button[data-e2e="post_video_button"]:not([disabled]), button.common-button-post-video:not([disabled])');
-                        if (postBtn && await postBtn.isVisible()) {
-                            log('Upload complete (Post button is enabled and visible).');
-                            break;
-                        }
-                    }
+                    // Loop dismiss popups mỗi 2s trong khi đợi Post button ready.
+                    // Trần thời gian và số lần hộp thoại lặp: xem upload-wait.js.
+                    await waitForUploadReady(uploadWaitDeps);
                 })();
 
                 await uploadCompletedPromise;
@@ -5606,7 +5624,7 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                 await dismissPopups(page);
             } catch (e) {
                 log(`Wait for upload completion timed out or failed: ${e.message}`);
-                if (isBrowserGone(e)) throw e;
+                if (isBrowserGone(e) || e instanceof UploadStuckError) throw e;
             }
 
             // --- NEW TASKS: Clear Title & Add Sound ---
@@ -5784,6 +5802,10 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
                 log(`Warning/Error waiting for upload completion: ${uploadErr.message}`);
                 if (isBrowserGone(uploadErr)) throw uploadErr;
             }
+
+            // Popup tải lỗi có thể hiện muộn, sau vòng đợi phía trên (lúc đang
+            // sửa nhạc). Nằm ngoài try để UploadStuckError không bị nuốt.
+            if (await hasRetryDialog()) await waitForUploadReady(uploadWaitDeps);
 
             // --- TASK: Content Check Lite ---
             let checkSuccess = true;
@@ -6296,7 +6318,9 @@ async function uploadVideo(profile, videoFolder, videos, limitUploads = false, u
             // ─── KẾT THÚC phần thân làm-lại-được của một video ─────────────
             } catch (videoErr) {
                 // Browser chết thì làm lại cũng vô nghĩa — không còn trang nào.
-                if (isBrowserGone(videoErr)) throw videoErr;
+                // Kẹt ở khâu tải lên thì không thử lại tại chỗ: kết thúc lượt
+                // của profile để nhả luồng, vòng sau tự nhặt lại video.
+                if (isBrowserGone(videoErr) || videoErr instanceof UploadStuckError) throw videoErr;
 
                 // TikTok đã nhận bài rồi thì tuyệt đối không làm lại: video đã
                 // nằm trên kênh, chạy lại vòng này là đăng thêm một bản nữa.
